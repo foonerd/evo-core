@@ -57,8 +57,12 @@ pub fn validate(schemas_path: Option<&Path>) -> Result<(), anyhow::Error> {
                 passed += 1;
             }
             Err(e) => {
-                println!("  FAIL {}: {e}", relative_to(&path, file).display());
-                failed.push((file.clone(), e.to_string()));
+                // `{e:#}` prints the whole cause chain, so the line
+                // names what is wrong, not only the file it is in.
+                let cause = format!("{e:#}");
+                let shown = relative_to(&path, file);
+                println!("  FAIL {}: {cause}", shown.display());
+                failed.push((shown, cause));
             }
         }
     }
@@ -69,9 +73,14 @@ pub fn validate(schemas_path: Option<&Path>) -> Result<(), anyhow::Error> {
         files.len()
     );
     if !failed.is_empty() {
+        let causes: Vec<String> = failed
+            .iter()
+            .map(|(file, cause)| format!("  {}: {cause}", file.display()))
+            .collect();
         return Err(anyhow!(
-            "{} schema file(s) failed validation",
-            failed.len()
+            "{} schema file(s) failed validation:\n{}",
+            failed.len(),
+            causes.join("\n")
         ));
     }
     Ok(())
@@ -639,5 +648,30 @@ course_correct_verbs = ["play", "play"]
         );
         let err = validate(Some(tmp.path())).unwrap_err();
         assert!(err.to_string().contains("schema file(s) failed"));
+    }
+
+    #[test]
+    fn validate_failure_carries_the_cause_of_each_file() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "audio/playback.v1.toml",
+            r#"
+schema_version = 1
+rack = "audio"
+shelf = "playback"
+shape = 1
+shape_kind = "warden"
+course_correct_verbs = ["play", "pause"]
+
+[[acceptance]]
+detail = "A row with no name."
+"#,
+        );
+        let err = validate(Some(tmp.path())).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("schema file(s) failed"), "{text}");
+        assert!(text.contains("audio/playback.v1.toml"), "{text}");
+        assert!(text.contains("name"), "{text}");
     }
 }
