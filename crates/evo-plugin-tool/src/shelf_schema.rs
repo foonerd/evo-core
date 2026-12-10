@@ -15,6 +15,7 @@
 //!
 //! Bail with a non-zero exit when none of the above resolves.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -208,6 +209,10 @@ struct ShelfSchema {
     course_correct_verbs: Vec<String>,
     #[serde(default)]
     acceptance: Vec<ShelfAcceptance>,
+    /// Subjects the shelf publishes. Each is one of two shapes,
+    /// checked by `ShelfSubject::validate`.
+    #[serde(default)]
+    subjects: Vec<ShelfSubject>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +233,65 @@ struct ShelfAcceptance {
     name: String,
     #[serde(default)]
     detail: Option<String>,
+}
+
+/// One subject a shelf publishes, in one of two shapes.
+///
+/// - **Addressed**: `addressing = { scheme, value }`,
+///   `subject_type` and `description`. The subject is found at an
+///   external addressing and carries the named type.
+/// - **Named**: `name`, `description` and one or more `fields`,
+///   with optional `record_types` and `enums` tables. The subject
+///   is a record the shelf describes by field.
+///
+/// A subject that declares both `subject_type` and `name`, neither
+/// of them, or keys of the other shape is refused. A key outside
+/// both shapes is refused at deserialise time.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShelfSubject {
+    #[serde(default)]
+    addressing: Option<SubjectAddressing>,
+    #[serde(default)]
+    subject_type: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    description: String,
+    #[serde(default)]
+    fields: Vec<SubjectField>,
+    /// Named record layouts: `[[subjects.record_types.<name>]]`
+    /// tables, each a list of fields.
+    #[serde(default)]
+    record_types: BTreeMap<String, Vec<SubjectField>>,
+    /// Named enumerations: `[[subjects.enums.<name>]]` tables, each
+    /// a list of values.
+    #[serde(default)]
+    enums: BTreeMap<String, Vec<SubjectEnumValue>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectAddressing {
+    scheme: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectField {
+    name: String,
+    #[serde(rename = "type")]
+    field_type: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectEnumValue {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 impl ShelfSchema {
@@ -334,6 +398,12 @@ impl ShelfSchema {
                 ));
             }
         }
+
+        for (index, subject) in self.subjects.iter().enumerate() {
+            subject
+                .validate()
+                .with_context(|| format!("subject #{}", index + 1))?;
+        }
         Ok(())
     }
 
@@ -344,6 +414,146 @@ impl ShelfSchema {
             schema_version: self.schema_version,
             shape: self.shape,
         }
+    }
+}
+
+impl ShelfSubject {
+    fn validate(&self) -> Result<(), anyhow::Error> {
+        if self.description.trim().is_empty() {
+            return Err(anyhow!("description must be a non-empty string"));
+        }
+        match (&self.subject_type, &self.name) {
+            (Some(_), Some(_)) => Err(anyhow!(
+                "declares both `subject_type` and `name`; an addressed \
+                 subject uses `addressing` and `subject_type`, a named \
+                 subject uses `name` and `fields`"
+            )),
+            (Some(subject_type), None) => self.validate_addressed(subject_type),
+            (None, Some(name)) => self.validate_named(name),
+            (None, None) => Err(anyhow!(
+                "declares neither `subject_type` nor `name`; an addressed \
+                 subject uses `addressing` and `subject_type`, a named \
+                 subject uses `name` and `fields`"
+            )),
+        }
+    }
+
+    fn validate_addressed(
+        &self,
+        subject_type: &str,
+    ) -> Result<(), anyhow::Error> {
+        if subject_type.trim().is_empty() {
+            return Err(anyhow!("subject_type must be a non-empty string"));
+        }
+        let Some(addressing) = &self.addressing else {
+            return Err(anyhow!(
+                "addressed subject {subject_type:?} declares no \
+                 `addressing` table with `scheme` and `value`"
+            ));
+        };
+        if addressing.scheme.trim().is_empty() {
+            return Err(anyhow!(
+                "addressing.scheme must be a non-empty string"
+            ));
+        }
+        if addressing.value.trim().is_empty() {
+            return Err(anyhow!("addressing.value must be a non-empty string"));
+        }
+        if !self.fields.is_empty()
+            || !self.record_types.is_empty()
+            || !self.enums.is_empty()
+        {
+            return Err(anyhow!(
+                "addressed subject {subject_type:?} declares `fields`, \
+                 `record_types` or `enums` (only valid on a named subject)"
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_named(&self, name: &str) -> Result<(), anyhow::Error> {
+        if name.trim().is_empty() {
+            return Err(anyhow!("name must be a non-empty string"));
+        }
+        if self.addressing.is_some() {
+            return Err(anyhow!(
+                "named subject {name:?} declares `addressing` (only valid \
+                 on an addressed subject, with `subject_type`)"
+            ));
+        }
+        if self.fields.is_empty() {
+            return Err(anyhow!("named subject {name:?} declares no `fields`"));
+        }
+        for field in &self.fields {
+            field.validate(name)?;
+        }
+        for (record, fields) in &self.record_types {
+            if record.trim().is_empty() {
+                return Err(anyhow!(
+                    "`record_types` names in subject {name:?} must be \
+                     non-empty"
+                ));
+            }
+            for field in fields {
+                field.validate(&format!("{name}.{record}"))?;
+            }
+        }
+        for (enumeration, values) in &self.enums {
+            if enumeration.trim().is_empty() {
+                return Err(anyhow!(
+                    "`enums` names in subject {name:?} must be non-empty"
+                ));
+            }
+            for value in values {
+                if value.name.trim().is_empty() {
+                    return Err(anyhow!(
+                        "value names in enum {enumeration:?} of subject \
+                         {name:?} must be non-empty"
+                    ));
+                }
+                if value
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.trim().is_empty())
+                {
+                    return Err(anyhow!(
+                        "value {:?} in enum {enumeration:?} of subject \
+                         {name:?} has an empty description; leave it out \
+                         or fill it",
+                        value.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SubjectField {
+    /// `owner` names the subject, or `subject.record`, the field
+    /// belongs to, so a refusal says where the field sits.
+    fn validate(&self, owner: &str) -> Result<(), anyhow::Error> {
+        if self.name.trim().is_empty() {
+            return Err(anyhow!("field names in {owner:?} must be non-empty"));
+        }
+        if self.field_type.trim().is_empty() {
+            return Err(anyhow!(
+                "field {:?} in {owner:?} must have a non-empty type",
+                self.name
+            ));
+        }
+        if self
+            .description
+            .as_deref()
+            .is_some_and(|d| d.trim().is_empty())
+        {
+            return Err(anyhow!(
+                "field {:?} in {owner:?} has an empty description; leave \
+                 it out or fill it",
+                self.name
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -673,5 +883,271 @@ detail = "A row with no name."
         assert!(text.contains("schema file(s) failed"), "{text}");
         assert!(text.contains("audio/playback.v1.toml"), "{text}");
         assert!(text.contains("name"), "{text}");
+    }
+
+    /// A respondent schema that carries `subjects` appended to it.
+    fn schema_with_subjects(subjects: &str) -> String {
+        format!("{}\n{subjects}", good_schema())
+    }
+
+    /// Validate one schema body and return the failure text, or
+    /// `None` when it validates.
+    fn failure_text(body: &str) -> Option<String> {
+        let tmp = TempDir::new().unwrap();
+        write_file(tmp.path(), "storage/usb.v1.toml", body);
+        validate(Some(tmp.path())).err().map(|e| e.to_string())
+    }
+
+    const ADDRESSED_SUBJECT: &str = r#"
+[[subjects]]
+addressing = { scheme = "evo.storage.usb.drives", value = "local" }
+subject_type = "storage_usb_drives"
+description = "Full USB-drive inventory envelope."
+"#;
+
+    #[test]
+    fn validate_passes_an_addressed_subject() {
+        let body = schema_with_subjects(ADDRESSED_SUBJECT);
+        assert_eq!(failure_text(&body), None);
+    }
+
+    #[test]
+    fn validate_passes_a_named_subject_with_one_field() {
+        let body = schema_with_subjects(
+            r#"
+[[subjects]]
+name = "audio.multiroom.local_role"
+description = "The local node's role."
+
+[[subjects.fields]]
+name = "role"
+type = "string"
+description = "The effective role."
+"#,
+        );
+        assert_eq!(failure_text(&body), None);
+    }
+
+    #[test]
+    fn validate_passes_a_named_subject_with_records_and_enums() {
+        let body = schema_with_subjects(
+            r#"
+[[subjects]]
+name = "audio.multiroom.frame_trace"
+description = "A rolling trace."
+
+[[subjects.fields]]
+name = "records"
+type = "array"
+description = "The trace records."
+
+[[subjects.record_types.frame_trace_record]]
+name = "sequence"
+type = "u64"
+description = "The frame's sequence counter."
+
+[[subjects.enums.state_badge]]
+name = "solo"
+description = "A solo device."
+"#,
+        );
+        assert_eq!(failure_text(&body), None);
+    }
+
+    #[test]
+    fn validate_refuses_an_empty_enum_value_or_record_field_name() {
+        let cases = [
+            (
+                "enum value without a name",
+                r#"
+[[subjects]]
+name = "audio.multiroom.frame_trace"
+description = "A trace."
+
+[[subjects.fields]]
+name = "records"
+type = "array"
+
+[[subjects.enums.state_badge]]
+name = " "
+"#,
+                "value names in enum",
+            ),
+            (
+                "record field without a type",
+                r#"
+[[subjects]]
+name = "audio.multiroom.frame_trace"
+description = "A trace."
+
+[[subjects.fields]]
+name = "records"
+type = "array"
+
+[[subjects.record_types.frame_trace_record]]
+name = "sequence"
+type = " "
+"#,
+                "non-empty type",
+            ),
+        ];
+        for (label, subjects, needle) in cases {
+            let text = failure_text(&schema_with_subjects(subjects))
+                .unwrap_or_else(|| panic!("{label}: expected a failure"));
+            assert!(text.contains(needle), "{label}: {text}");
+        }
+    }
+
+    #[test]
+    fn validate_passes_a_file_with_no_subjects() {
+        assert_eq!(failure_text(good_schema()), None);
+    }
+
+    #[test]
+    fn validate_refuses_the_subject_keys_that_belong_to_neither_shape() {
+        // The shape the USB schema carried before it moved to the
+        // addressed shape: each key on its own, then all of them.
+        let old_usb = r#"
+[[subjects]]
+subject = "storage_usb_drives"
+kind = "singleton"
+addressing = "evo.storage.usb.drives:local"
+description = "Full USB-drive inventory envelope."
+payload = "tbd-review"
+"#;
+        // An extra key has to sit in the subject's own table, so
+        // splice it in ahead of `description`.
+        let spliced =
+            |extra: &str| {
+                schema_with_subjects(&ADDRESSED_SUBJECT.replace(
+                    "description =",
+                    &format!("{extra}\ndescription ="),
+                ))
+            };
+        let cases = [
+            ("subject", spliced("subject = \"storage_usb_drives\""), "unknown field `subject`"),
+            ("kind", spliced("kind = \"singleton\""), "unknown field `kind`"),
+            ("payload", spliced("payload = \"tbd-review\""), "unknown field `payload`"),
+            (
+                "string addressing",
+                schema_with_subjects(
+                    &ADDRESSED_SUBJECT.replace(
+                        "{ scheme = \"evo.storage.usb.drives\", value = \"local\" }",
+                        "\"evo.storage.usb.drives:local\"",
+                    ),
+                ),
+                "invalid type: string",
+            ),
+            ("the old table whole", schema_with_subjects(old_usb), "unknown field"),
+        ];
+        for (label, body, needle) in cases {
+            let text = failure_text(&body)
+                .unwrap_or_else(|| panic!("{label}: expected a failure"));
+            assert!(text.contains("schema file(s) failed"), "{label}: {text}");
+            assert!(text.contains("storage/usb.v1.toml"), "{label}: {text}");
+            assert!(text.contains(needle), "{label}: {text}");
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_subject_with_both_subject_type_and_name() {
+        let body = schema_with_subjects(
+            r#"
+[[subjects]]
+addressing = { scheme = "evo.storage.usb.drives", value = "local" }
+subject_type = "storage_usb_drives"
+name = "storage.usb.drives"
+description = "Both shapes at once."
+"#,
+        );
+        let text = failure_text(&body).expect("a subject of both shapes fails");
+        assert!(text.contains("subject #1"), "{text}");
+        assert!(text.contains("both `subject_type` and `name`"), "{text}");
+    }
+
+    #[test]
+    fn validate_refuses_a_subject_that_mixes_or_omits_its_keys() {
+        let cases = [
+            (
+                "neither subject_type nor name",
+                r#"
+[[subjects]]
+addressing = { scheme = "evo.storage.usb.drives", value = "local" }
+description = "No type."
+"#,
+                "neither `subject_type` nor `name`",
+            ),
+            (
+                "addressed without addressing",
+                r#"
+[[subjects]]
+subject_type = "storage_usb_drives"
+description = "No addressing."
+"#,
+                "declares no `addressing` table",
+            ),
+            (
+                "empty scheme",
+                r#"
+[[subjects]]
+addressing = { scheme = " ", value = "local" }
+subject_type = "storage_usb_drives"
+description = "Empty scheme."
+"#,
+                "addressing.scheme",
+            ),
+            (
+                "addressed with fields",
+                r#"
+[[subjects]]
+addressing = { scheme = "evo.storage.usb.drives", value = "local" }
+subject_type = "storage_usb_drives"
+description = "Carries a field."
+
+[[subjects.fields]]
+name = "role"
+type = "string"
+"#,
+                "only valid on a named subject",
+            ),
+            (
+                "named with addressing",
+                r#"
+[[subjects]]
+name = "storage.usb.drives"
+addressing = { scheme = "evo.storage.usb.drives", value = "local" }
+description = "Named, addressed."
+
+[[subjects.fields]]
+name = "role"
+type = "string"
+"#,
+                "only valid on an addressed subject",
+            ),
+            (
+                "named without fields",
+                r#"
+[[subjects]]
+name = "storage.usb.drives"
+description = "No fields."
+"#,
+                "declares no `fields`",
+            ),
+            (
+                "empty description",
+                r#"
+[[subjects]]
+addressing = { scheme = "evo.storage.usb.drives", value = "local" }
+subject_type = "storage_usb_drives"
+description = " "
+"#,
+                "description must be a non-empty string",
+            ),
+        ];
+        for (label, subjects, needle) in cases {
+            let text = failure_text(&schema_with_subjects(subjects))
+                .unwrap_or_else(|| panic!("{label}: expected a failure"));
+            assert!(text.contains(needle), "{label}: {text}");
+        }
     }
 }
