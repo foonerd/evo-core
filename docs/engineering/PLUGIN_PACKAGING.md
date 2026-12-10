@@ -894,9 +894,9 @@ Each example is a complete buildable crate with its own manifest and a README po
 Shelf shapes are published, versioned, and consumed independently of the steward release cycle. Two surfaces:
 
 - **In-tree skeleton** at `dist/catalogue/schemas/` in the framework source tree. One file per `(rack, shelf, shape)` tuple, naming convention `<rack>/<shelf>.v<N>.toml`. Carries the request types, payload shape, and acceptance criteria for the shape. The framework's admission gate validates a plugin's manifest `target.{shelf,shape}` against the catalogue at admission time (`CATALOGUE.md` §4.2); the schema files in this directory are what a plugin author reads to know what code contract that admission gate translates to. The skeleton today ships the schema for `example.echo` shape 1, the slot the in-tree reference distribution uses.
-- **Future sibling repository** `foonerd/evo-catalogue-schemas` for the brand-neutral framework-tier shelves (the `org.evoframework.*` namespace). Spin-out is a follow-on action; until it lands the in-tree skeleton remains the canonical reference for the on-disk shape and per-domain catalogue-schemas live under each distribution's own publication.
+- **Sibling repository** [`foonerd/evo-catalogue-schemas`](https://github.com/foonerd/evo-catalogue-schemas) holds the brand-neutral framework-tier shelves (the `org.evoframework.*` namespace). The in-tree skeleton keeps `example/echo.v1.toml` as the on-disk shape reference.
 
-Validation tooling: `evo-plugin-tool catalogue lint` already validates the catalogue document grammar (racks, shelves, subject types, predicates, inverses, the `shape_supports` discipline). A `validate-shelf-schema` subcommand consuming the per-shelf TOML in this directory ships on the same follow-on cycle as the sibling-repo spin-out.
+Validation tooling: `evo-plugin-tool catalogue lint` validates the catalogue document grammar (racks, shelves, subject types, predicates, inverses, the `shape_supports` discipline). `evo-plugin-tool catalogue validate-shelf-schema` validates the per-shelf schema files.
 
 Distributions may publish their own schema repositories for distribution-specific shelves. A plugin targeting a vendor-specific shelf reads its schema from that vendor distribution's schema publication, validates locally, then packages.
 
