@@ -423,6 +423,29 @@ run_pre_tag_check "${KIOSK_ENG}" "evo-kiosk-eng"
     --public-repo "${KIOSK_PUB}" \
     "${PROMOTE_FLAGS[@]}") || die "evo-kiosk promote failed"
 
+# The kiosk piece checks out foonerd/evo-kiosk-eng at this tag.
+# Public promote pushes evo-kiosk, not that eng remote. The eng
+# branch carries the version commit; the tag is what the piece checks out.
+log "push eng branches ${TAG}"
+if (( DRY_RUN == 1 )) || (( NO_PUSH == 1 )); then
+    log "dry-run/no-push — would push eng branches ${TAG}"
+else
+    for eng in "${SCHEMAS_ENG}" "${CORE_ENG}" "${AUDIO_ENG}" "${UI_ENG}" "${KIOSK_ENG}"; do
+        git -C "${eng}" push origin "refs/heads/${TAG}:refs/heads/${TAG}" \
+            || die "$(basename "${eng}"): push of branch ${TAG} failed"
+    done
+    # The kiosk piece checks this tag out. A same-named branch must not be
+    # the only ref on the remote.
+    (
+        cd "${KIOSK_ENG}"
+        if (( ALLOW_RETAG == 1 )); then
+            git push --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+        else
+            git push origin "refs/tags/${TAG}:refs/tags/${TAG}"
+        fi
+    ) || die "evo-kiosk-eng: push of tag ${TAG} failed"
+fi
+
 dispatch_public_cut
 
 log "PASS. cut(${CUT_V}) complete: eng promote + public pieces/bake for ${TAG}."
