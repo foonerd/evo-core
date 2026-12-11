@@ -48,6 +48,15 @@
 
 set -euo pipefail
 
+# Promote compiles tests inside a staging tree and bakes that tree's
+# path into the binary. A caller-supplied CARGO_TARGET_DIR is shared
+# across those trees, so the next promote reuses the binary and the
+# test reads the staging directory the previous run already deleted.
+# Each promote keeps its target inside its own staging directory.
+# TMPDIR is left alone: point it at a real disk so that target is
+# not on tmpfs.
+unset CARGO_TARGET_DIR
+
 TAG=""
 CONFIG=""
 CHANNEL="dev"
