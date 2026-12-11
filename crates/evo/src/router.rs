@@ -169,7 +169,7 @@ pub struct PluginEntry {
     pub policy: ArcSwap<EnforcementPolicy>,
     /// Full manifest that admitted this plugin. Held as `Arc` so
     /// dispatch never pays a clone cost. The admission engine's
-    /// `reload_plugin` API reads `lifecycle.hot_reload` from here
+    /// `reload_plugin` API reads `lifecycle.mode` from here
     /// (in-process plugins have no disk source); admin /
     /// introspection paths surface its other fields without
     /// rereading from disk. `None` for legacy entries built via
@@ -1041,11 +1041,15 @@ impl PluginRouter {
         None
     }
 
-    /// Remove a specific plugin from the routing table.
+    /// Remove the first occupant of `shelf` from the routing table.
     ///
-    /// The plugin is identified by name; every shelf it occupies
-    /// is evicted (multi-stocking primitive invariant). Returns
-    /// the evicted Arc when found, `None` otherwise.
+    /// The plugin is identified by shelf only: on a shelf several
+    /// plugins occupy, it is the first admitted of them, whichever
+    /// plugin the caller had in mind. Every shelf that plugin
+    /// occupies is evicted (multi-stocking primitive invariant).
+    /// Returns the evicted Arc when found, `None` otherwise. To
+    /// remove a named plugin use [`Self::remove_by_name`]; to remove
+    /// one entry use [`Self::remove_entry`].
     ///
     /// The caller is responsible for unloading the returned
     /// entry's handle and reaping its child process; this method
@@ -1090,6 +1094,40 @@ impl PluginRouter {
                 inner.admission_order.retain(|s| s != shelf);
             }
         }
+        Some(entry)
+    }
+
+    /// Remove exactly `entry` from the routing table: every shelf
+    /// it occupies drops it, by identity rather than by name or
+    /// shelf. Returns `false` when `entry` is no longer admitted,
+    /// either because it was already removed or because a later
+    /// admission under the same name replaced it.
+    ///
+    /// The caller is responsible for unloading the entry's handle
+    /// and reaping its child process; this method only updates the
+    /// routing table.
+    pub fn remove_entry(&self, entry: &Arc<PluginEntry>) -> bool {
+        let mut inner = self.inner.write().expect("router inner poisoned");
+        evict_entry(&mut inner, entry)
+    }
+
+    /// Remove the plugin named `name` from the routing table: every
+    /// shelf it occupies drops it, and the plugins it shares a shelf
+    /// with stay. Returns the evicted Arc, or `None` when no plugin
+    /// of that name is admitted.
+    ///
+    /// The caller is responsible for unloading the returned
+    /// entry's handle and reaping its child process; this method
+    /// only updates the routing table.
+    pub fn remove_by_name(&self, name: &str) -> Option<Arc<PluginEntry>> {
+        let mut inner = self.inner.write().expect("router inner poisoned");
+        let entry = inner
+            .by_shelf
+            .values()
+            .flat_map(|occupants| occupants.iter())
+            .find(|e| e.name == name)
+            .cloned()?;
+        evict_entry(&mut inner, &entry);
         Some(entry)
     }
 
@@ -1834,6 +1872,28 @@ impl PluginRouter {
         }
         out
     }
+}
+
+/// Drop `entry`, by identity, from every shelf it occupies, and
+/// forget any shelf left empty. Returns whether it was found.
+fn evict_entry(inner: &mut RouterInner, entry: &Arc<PluginEntry>) -> bool {
+    let mut found = false;
+    let mut emptied = Vec::new();
+    for (shelf, occupants) in inner.by_shelf.iter_mut() {
+        let before = occupants.len();
+        occupants.retain(|e| !Arc::ptr_eq(e, entry));
+        if occupants.len() != before {
+            found = true;
+            if occupants.is_empty() {
+                emptied.push(shelf.clone());
+            }
+        }
+    }
+    for shelf in emptied {
+        inner.by_shelf.remove(&shelf);
+        inner.admission_order.retain(|s| s != &shelf);
+    }
+    found
 }
 
 /// Helper available to the admission engine for dispatching
@@ -3656,6 +3716,44 @@ course_correct_verbs = [{verbs_list}]
         assert_eq!(occ.len(), 2);
         assert_eq!(occ[0].name, "artwork.local");
         assert_eq!(occ[1].name, "artwork.online");
+    }
+
+    #[tokio::test]
+    async fn remove_by_name_takes_only_the_named_occupant() {
+        // Two respondents share artwork.providers; removing the one
+        // admitted second leaves the one admitted first in place.
+        let router = PluginRouter::new(StewardState::for_tests());
+        for (name, verb) in [
+            ("artwork.local", "artwork.resolve"),
+            ("artwork.online", "artwork.resolve_online"),
+        ] {
+            let r: Box<dyn ErasedRespondent> =
+                Box::new(RespondentAdapter::new(EchoRespondent {
+                    name: name.into(),
+                }));
+            let entry = Arc::new(
+                PluginEntry::new(
+                    name.into(),
+                    "artwork.providers".into(),
+                    AdmittedHandle::Respondent(r),
+                )
+                .with_stockings(vec![make_stocking(
+                    "artwork.providers",
+                    evo_plugin_sdk::manifest::StockingRole::Respondent,
+                    &[verb],
+                )]),
+            );
+            router.insert(entry).expect("co-occupant admits");
+        }
+
+        let removed = router
+            .remove_by_name("artwork.online")
+            .expect("artwork.online is admitted");
+        assert_eq!(removed.name, "artwork.online");
+        let occ = router.occupants_of("artwork.providers");
+        assert_eq!(occ.len(), 1);
+        assert_eq!(occ[0].name, "artwork.local");
+        assert!(router.remove_by_name("artwork.online").is_none());
     }
 
     #[tokio::test]

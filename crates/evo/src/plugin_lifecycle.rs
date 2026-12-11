@@ -3,10 +3,10 @@
 //! Owns the file watcher on `/etc/evo/plugins.d/` and the
 //! reload-event surface that downstream consumers (admission
 //! engine, reactive-only plugin substrate diff applicator)
-//! react to. Emits `PluginLiveReloadStarted` happenings on
-//! TOML edits + operator gestures; the admission-engine
-//! integration that completes the reload cycle is the next
-//! stage's concern.
+//! react to. It publishes a reload request for each TOML edit
+//! and operator gesture; [`spawn_dispatcher`] hands each to the
+//! admission engine, which dispatches on the plugin's
+//! `lifecycle.mode` and emits `PluginReloadDispatched`.
 //!
 //! Design constraints:
 //! - inotify on Linux full-participant + embedded Linux tiers
@@ -117,10 +117,8 @@ impl PluginLifecycleCoordinator {
     /// Construct the coordinator. Pass the plugins directory
     /// (typically `/etc/evo/plugins.d/`). Reload-request
     /// events publish on the coordinator's own broadcast
-    /// channel; the admission engine integration that emits
-    /// `PluginLiveReloadStarted` / `Completed` / `Failed`
-    /// happenings reads from that channel and emits with the
-    /// manifest version context it has.
+    /// channel; [`spawn_dispatcher`] reads that channel and hands
+    /// each request to the admission engine.
     pub fn new(plugins_dir: impl Into<PathBuf>) -> Arc<Self> {
         let (reload_tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         Arc::new(Self {

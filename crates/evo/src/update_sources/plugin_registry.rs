@@ -8,11 +8,15 @@
 //! compares each listing's best-version-for-host against the
 //! locally-admitted plugin's version, and reports newer
 //! versions as [`UpdateAvailable`] entries through the
-//! [`UpdateSource`] trait. `apply_update` stages the
-//! registry-supplied bundle URL to the plugin stage
-//! directory; the existing four-path-admission watcher then
-//! picks up the staged bundle and admits the new version
-//! asynchronously.
+//! [`UpdateSource`] trait. `apply_update` refuses an update
+//! of a plugin that is admitted with
+//! [`UpdateError::UpgradeNotSupported`], before it fetches or
+//! writes anything: the source has no path that replaces an
+//! admitted plugin and keeps its state. For a plugin that is
+//! not admitted, `apply_update` stages the registry-supplied
+//! bundle URL to the plugin stage directory; the
+//! four-path-admission watcher then picks up the staged
+//! bundle and admits it asynchronously.
 //!
 //! ## Design
 //!
@@ -54,7 +58,7 @@
 //!   the four-path-admission ADR.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -67,6 +71,7 @@ use crate::plugin_registry::{
     host_architecture, pick_version_for_arch, PluginRegistryRuntime,
     RegistryManifest, RegistryPluginListing, RegistryPluginVersion,
 };
+use crate::plugin_stage::write_staged_file;
 use crate::router::PluginRouter;
 
 /// Maximum bundle size the source will stage. Mirrors the
@@ -99,12 +104,10 @@ impl std::fmt::Debug for PluginRegistrySource {
 }
 
 impl PluginRegistrySource {
-    /// Construct a source. The stage directory is the same
-    /// `<plugin_data_root>/stage` directory the existing
-    /// `install_plugin_from_url` wire op stages to; the
-    /// admission watcher consumes from here. Caller ensures
-    /// the directory exists (boot-time wiring already does
-    /// this).
+    /// Construct a source. `stage_dir` is the directory the
+    /// stage watcher polls (`[plugins.stage] dir`); the watcher
+    /// admits what is staged there. Each apply creates the
+    /// directory when it is absent.
     pub fn new(
         registry_runtime: Arc<PluginRegistryRuntime>,
         router: Arc<PluginRouter>,
@@ -276,7 +279,10 @@ impl UpdateSource for PluginRegistrySource {
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities {
             background_check: true,
-            atomic_apply: true,
+            // Staging hands the bundle to the stage watcher
+            // and returns; nothing here holds the prior
+            // install to fall back to.
+            atomic_apply: false,
             requires_restart: RestartLevel::Plugin,
             rollback_supported: false,
             size_estimate: false,
@@ -312,14 +318,22 @@ impl UpdateSource for PluginRegistrySource {
                         "malformed update id: {raw}"
                     ))
                 })?;
+            // An admitted plugin is not replaced: the stage
+            // path would delete its install, `state/` and
+            // `credentials/` included, before admitting the
+            // new bundle. Refused before any fetch or write,
+            // dry run included.
+            if self.router.contains_plugin(plugin_name) {
+                return Err(UpdateError::UpgradeNotSupported(format!(
+                    "{plugin_name} is admitted; the plugin registry \
+                     source does not replace an admitted plugin"
+                )));
+            }
             let (url, signature) = self.locate_bundle(id).await?;
             if options.dry_run {
                 // Dry run: locate the bundle (verifies the
                 // update exists in a registry's manifest)
-                // but stop short of fetching it. The source
-                // declares atomic_apply and the dry-run path
-                // here is the natural "would this work"
-                // question.
+                // but stop short of fetching it.
                 return Ok(UpdateOutcome {
                     id: id.clone(),
                     component: plugin_name.to_string(),
@@ -340,11 +354,9 @@ impl UpdateSource for PluginRegistrySource {
                 id: id.clone(),
                 component: plugin_name.to_string(),
                 applied_version: target_version.to_string(),
-                // The watcher will admit the staged bundle
-                // and that admission may restart the running
-                // plugin (per its lifecycle.hot_reload
-                // declaration). We surface Plugin as the
-                // worst-case the source's capabilities
+                // The watcher admits the staged bundle and
+                // starts the plugin. We surface Plugin as
+                // the worst case the source's capabilities
                 // declared.
                 restart_initiated: RestartLevel::Plugin,
                 dry_run: false,
@@ -435,24 +447,31 @@ fn fetch_to_stage(
     let safe_version = sanitise_filename(target_version);
     let bundle_filename =
         format!("{safe_name}-{safe_version}-{timestamp_ms}{extension}");
-    let bundle_path = stage_dir.join(&bundle_filename);
-    std::fs::write(&bundle_path, &body).map_err(|e| {
-        UpdateError::ApplyFailed(format!(
-            "writing staged bundle to {}: {e}",
-            bundle_path.display()
-        ))
-    })?;
-    if let Some(sig) = signature {
-        let sig_path = bundle_path.with_extension(format!(
-            "{}.sig",
-            extension.trim_start_matches('.')
-        ));
-        std::fs::write(&sig_path, sig).map_err(|e| {
+    // Whoever may drop bundles may write the stage directory, so
+    // both files are created without following a symlink there.
+    let bundle_path = write_staged_file(stage_dir, &bundle_filename, &body)
+        .map_err(|e| {
             UpdateError::ApplyFailed(format!(
-                "writing signature sidecar to {}: {e}",
-                sig_path.display()
+                "writing staged bundle to {}: {e}",
+                stage_dir.join(&bundle_filename).display()
             ))
         })?;
+    if let Some(sig) = signature {
+        let sig_filename = Path::new(&bundle_filename)
+            .with_extension(format!(
+                "{}.sig",
+                extension.trim_start_matches('.')
+            ))
+            .to_string_lossy()
+            .into_owned();
+        write_staged_file(stage_dir, &sig_filename, sig.as_bytes()).map_err(
+            |e| {
+                UpdateError::ApplyFailed(format!(
+                    "writing signature sidecar to {}: {e}",
+                    stage_dir.join(&sig_filename).display()
+                ))
+            },
+        )?;
     }
     Ok(bundle_path)
 }
@@ -573,5 +592,70 @@ mod tests {
         assert_eq!(upd.available_version, "1.3.0");
         assert_eq!(upd.severity, UpdateSeverity::Routine);
         assert_eq!(upd.requires_restart, RestartLevel::Plugin);
+    }
+    /// Answer one HTTP request on a loopback port with `body`;
+    /// returns a URL for it.
+    fn serve_once(body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = s.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+        });
+        format!("http://{addr}/bundle.tar.gz")
+    }
+
+    #[test]
+    fn a_staged_bundle_is_not_written_through_a_planted_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, b"original").unwrap();
+        // A staged name carries the millisecond it was written:
+        // plant a link at every bundle and sidecar name the next
+        // few seconds can produce, as whoever writes the stage
+        // directory can.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        for ms in now..now + 5000 {
+            for name in [
+                format!("org.x.p-1.2.3-{ms}.tar.gz"),
+                format!("org.x.p-1.2.3-{ms}.tar.tar.gz.sig"),
+            ] {
+                std::os::unix::fs::symlink(&outside, stage.join(name)).unwrap();
+            }
+        }
+
+        let staged = fetch_to_stage(
+            &serve_once(b"bundle bytes"),
+            &stage,
+            "org.x.p",
+            "1.2.3",
+            Some("signature"),
+        )
+        .expect("staged");
+
+        assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+        let sidecar = staged.with_extension("tar.gz.sig");
+        for (path, content) in [
+            (&staged, &b"bundle bytes"[..]),
+            (&sidecar, &b"signature"[..]),
+        ] {
+            let kind = std::fs::symlink_metadata(path).unwrap().file_type();
+            assert!(kind.is_file(), "{} is not a file", path.display());
+            assert_eq!(std::fs::read(path).unwrap(), content);
+        }
     }
 }

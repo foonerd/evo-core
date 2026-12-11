@@ -82,33 +82,20 @@ pub trait Plugin: Send + Sync {
     /// failure counts) decides when unhealthy translates to action.
     fn health_check(&self) -> impl Future<Output = HealthReport> + Send + '_;
 
-    /// Prepare for a live reload by emitting a state blob the
-    /// reloaded instance will receive.
+    /// Produce a state blob for a successor instance to take over.
     ///
-    /// The framework calls this on a plugin admitted with
-    /// `lifecycle.hot_reload = "live"` when an operator (or the
-    /// `reload_plugin` wire op) requests a live reload. The
-    /// returned blob is opaque to the framework: plugin author
-    /// defines the schema (the `schema_version` field on the
-    /// blob is advisory only — used by the plugin's own
-    /// `load_with_state` to dispatch migration paths).
+    /// The steward does not call this: no reload carries state
+    /// from one instance to the next. A reload dispatches on the
+    /// manifest's `lifecycle.mode`, so a `reload-cleanable` plugin
+    /// is unloaded and admitted again cold, and
+    /// `lifecycle.hot_reload = "live"` is parsed and not read. The
+    /// SDK's out-of-process host still answers a
+    /// `prepare_for_live_reload` frame by calling this, so a
+    /// plugin may implement it; the default returns `Ok(None)`.
     ///
-    /// Returning `Ok(None)` is the explicit "this plugin has no
-    /// state worth preserving across the reload; cold-load is
-    /// fine." The default implementation returns `Ok(None)`, so
-    /// plugins not opting in get the equivalent of
-    /// `lifecycle.hot_reload = "restart"` semantics.
-    ///
-    /// Plugin authors implementing live reload pair this with
-    /// [`load_with_state`](Plugin::load_with_state); the two
-    /// methods together carry the plugin's transient runtime
-    /// state across the reload boundary.
-    ///
-    /// State blob payloads have a framework-enforced size cap
-    /// (16 MiB default; 64 MiB ceiling). Plugins managing larger
-    /// transient state use durable persistence (per-plugin
-    /// `state_dir`, subject store) instead of routing through
-    /// the live-reload blob.
+    /// State a plugin needs across a reload belongs in its
+    /// durable persistence (per-plugin `state_dir`, the subject
+    /// store).
     fn prepare_for_live_reload(
         &self,
     ) -> impl Future<Output = Result<Option<StateBlob>, PluginError>> + Send + '_
@@ -118,20 +105,16 @@ pub trait Plugin: Send + Sync {
 
     /// Load with optional prior state.
     ///
-    /// The framework calls this on the live-reload path: after
-    /// the previous instance returned a blob from
-    /// [`prepare_for_live_reload`](Plugin::prepare_for_live_reload),
-    /// the framework calls `unload` (or terminates the OOP
-    /// process), then calls `load_with_state` on the new
-    /// instance with the blob. The plugin's implementation
-    /// validates the blob's `schema_version`, dispatches to the
-    /// appropriate migration logic, and resumes operation with
-    /// the prior state restored.
+    /// The SDK's out-of-process host calls this for every load,
+    /// passing the state blob the load frame carries. The steward
+    /// sends none, so from the steward `blob` is always `None`: no
+    /// reload carries state (see
+    /// [`prepare_for_live_reload`](Plugin::prepare_for_live_reload)).
+    /// In-process admission calls [`load`](Plugin::load).
     ///
-    /// `blob: None` means cold load — equivalent to calling
-    /// `load`. The default implementation forwards to `load`
-    /// and ignores the blob, so plugins not opting in get
-    /// correct cold-load behaviour by default.
+    /// `blob: None` means cold load, equivalent to calling
+    /// `load`. The default implementation forwards to `load` and
+    /// ignores the blob.
     fn load_with_state<'a>(
         &'a mut self,
         ctx: &'a LoadContext,
@@ -184,13 +167,12 @@ pub trait Plugin: Send + Sync {
     }
 }
 
-/// Opaque state blob carried across a live-reload boundary.
+/// Opaque state blob for [`Plugin::prepare_for_live_reload`] and
+/// [`Plugin::load_with_state`].
 ///
-/// The framework treats `payload` as bytes. The plugin author
-/// defines its schema; the schema version is the plugin's own
-/// concern. The framework records `schema_version` in the
-/// `PluginLiveReloadCompleted` happening for audit but does not
-/// validate or interpret the payload.
+/// The steward carries no blob across a reload; see those
+/// methods. The payload is bytes whose schema the plugin author
+/// defines; the schema version is the plugin's own concern.
 ///
 /// The blob is for **transient state in flight** — buffer
 /// contents, partial OAuth code, in-progress library scan
@@ -211,15 +193,13 @@ pub struct StateBlob {
     pub payload: Vec<u8>,
 }
 
-/// Default soft cap on a [`StateBlob::payload`] in bytes.
-/// Plugins with larger transient state should use durable
-/// persistence rather than route through live-reload.
+/// Default soft cap on a [`StateBlob::payload`] in bytes. Not read
+/// by the steward, which carries no blob across a reload.
 pub const DEFAULT_LIVE_RELOAD_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
-/// Hard ceiling on [`StateBlob::payload`] in bytes. The
-/// framework refuses to carry blobs above this size regardless
-/// of operator config — at this scale the plugin should be
-/// using durable persistence.
+/// Hard ceiling on [`StateBlob::payload`] in bytes. The wire's
+/// maximum frame size equals it. The steward carries no blob
+/// across a reload.
 pub const MAX_LIVE_RELOAD_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 /// Stable identity of a plugin, cross-checked against its manifest.

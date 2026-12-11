@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://evoframework.org/schemas/privileges.v1.json",
   "title": "Plugin Privileges Contract (v1.0)",
-  "description": "Declarative privilege contract for an evo plugin or framework surface. One file per surface (plugin / steward / distribution-bootstrap). Travels with the plugin through every admission path. The framework refuses to admit any surface whose declared contract diverges from host provisioning in either direction (under-provisioning OR over-provisioning).",
+  "description": "Declarative privilege contract for an evo plugin or framework surface. One file per surface (plugin / steward / distribution-bootstrap). Travels with the plugin through every admission path. Install and admission refuse a surface whose record does not parse or validate, or which declares has_os_dependencies true while a declared required binary or system service is absent from the host. They do not compare host_provisioning with the host, and do not refuse a host provisioned beyond the record.",
   "type": "object",
   "required": [
     "schema_version",
@@ -77,7 +77,7 @@
       }
     },
     "required_binaries": {
-      "description": "External executables the surface invokes at runtime. The admission-time parity gate verifies presence + minimum version on the host.",
+      "description": "External executables the surface invokes at runtime. The install-time and admission-time parity gate refuses the surface while any of them is absent from PATH. It checks presence only; min_version is not compared.",
       "type": "array",
       "minItems": 0,
       "items": {
@@ -91,11 +91,11 @@
             "pattern": "^[A-Za-z0-9_.+-]+$"
           },
           "min_version": {
-            "description": "Minimum acceptable version, semver-shaped. Optional. The framework calls the binary's --version (or equivalent) and compares.",
+            "description": "Minimum acceptable version, semver-shaped. Optional. Recorded for operators and tools; the parity gate does not compare it.",
             "type": "string"
           },
           "failure_mode": {
-            "description": "What happens when the binary is missing or below min_version. MUST be non-panic. Example: 'refuse to start; reason logged'.",
+            "description": "What the surface does when the binary fails, or goes missing after admission. MUST be non-panic. A binary absent at install or admission is not a mode the surface chooses: the parity gate refuses the surface, so this text cannot describe a warning or a degraded admission. Example: 'the mount verb refuses with a structured error naming the binary'.",
             "type": "string",
             "minLength": 1
           }
@@ -121,7 +121,7 @@
       }
     },
     "verification": {
-      "description": "Read-only commands the framework runs as the surface's declared service identity to confirm the contract is satisfied. Failure = admission refusal.",
+      "description": "Read-only commands that confirm, on a host, that the contract is satisfied. evo-plugin-tool privileges check runs each through /bin/sh as the user running the tool, not as the surface's service identity, unless --skip-verification is given; a command that exits non-zero is a blocking finding of that check. Install and admission do not run them.",
       "type": "object",
       "required": ["commands", "expected"],
       "additionalProperties": false,
@@ -136,7 +136,7 @@
           }
         },
         "expected": {
-          "description": "Human-readable expectations the commands collectively confirm. Used in admission-failure messages and audit reports.",
+          "description": "Human-readable expectations the commands collectively confirm. evo-plugin-tool privileges describe shows them.",
           "type": "array",
           "minItems": 1,
           "items": {

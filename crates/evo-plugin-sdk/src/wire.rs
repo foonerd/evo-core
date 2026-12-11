@@ -155,13 +155,8 @@ pub enum WireFrame {
         credentials_dir: String,
         /// Optional call deadline in milliseconds from now.
         deadline_ms: Option<u64>,
-        /// Optional state blob carried across an OOP live-reload
-        /// boundary. Present only when the steward is loading a
-        /// freshly-spawned plugin process to take over from a
-        /// previous instance whose `prepare_for_live_reload`
-        /// returned a non-empty blob; the new plugin's
-        /// `load_with_state` receives this for schema-aware
-        /// migration. Absent for cold loads at admission time.
+        /// Optional state blob for the plugin's `load_with_state`.
+        /// The steward never sets it: no reload carries state.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         live_reload_state: Option<LiveReloadState>,
     },
@@ -386,14 +381,11 @@ pub enum WireFrame {
     // ---------------------------------------------------------------
     // Steward -> Plugin: live-reload preparation request.
     // ---------------------------------------------------------------
-    /// `prepare_for_live_reload` request. The steward asks the
-    /// running plugin instance to emit a state blob it will hand to
-    /// a freshly-spawned successor instance whose `load_with_state`
-    /// performs schema-aware migration. The plugin returns a
-    /// [`PrepareForLiveReloadResponse`](Self::PrepareForLiveReloadResponse)
-    /// carrying the optional blob. A plugin that has nothing to
-    /// hand over returns `state = None`; the steward then performs
-    /// a cold load of the new instance.
+    /// `prepare_for_live_reload` request: asks the plugin for a
+    /// state blob. The steward does not send this frame (no reload
+    /// carries state); the SDK host answers it by calling
+    /// `Plugin::prepare_for_live_reload` and replying with
+    /// [`PrepareForLiveReloadResponse`](Self::PrepareForLiveReloadResponse).
     PrepareForLiveReload {
         /// Protocol version.
         v: u16,
@@ -2531,12 +2523,10 @@ pub enum WireFrame {
 /// Wire form of [`StateBlob`](crate::contract::StateBlob).
 ///
 /// Carried inside [`WireFrame::PrepareForLiveReloadResponse::state`]
-/// when the running instance returns a non-empty blob from
-/// `prepare_for_live_reload`, and inside
-/// [`WireFrame::Load::live_reload_state`] when the steward forwards
-/// that blob to a freshly-spawned successor instance. The framework
-/// converts to and from the SDK's `StateBlob` at the boundary; the
-/// payload is opaque on the wire (base64-encoded in JSON).
+/// and [`WireFrame::Load::live_reload_state`]. The steward sends
+/// neither a `prepare_for_live_reload` frame nor a load that
+/// carries state: no reload carries state. The payload is opaque
+/// on the wire (base64-encoded in JSON).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveReloadState {
     /// Plugin-defined schema version. Advisory; the new instance's
@@ -2544,9 +2534,8 @@ pub struct LiveReloadState {
     /// schema version is the plugin author's signal that the blob
     /// format changed.
     pub schema_version: u32,
-    /// Plugin-defined opaque payload. Subject to the framework's
-    /// `MAX_LIVE_RELOAD_BLOB_BYTES` cap; the steward refuses to
-    /// forward blobs larger than this.
+    /// Plugin-defined opaque payload, bounded by the wire's
+    /// maximum frame size (`MAX_LIVE_RELOAD_BLOB_BYTES`).
     #[serde(with = "crate::codec::base64_bytes")]
     pub payload: Vec<u8>,
 }

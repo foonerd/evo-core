@@ -109,9 +109,8 @@ impl AdmittedHandle {
         }
     }
 
-    /// Dispatch to the inner plugin's `prepare_for_live_reload`. Used
-    /// by the admission engine's Live-mode reload path to obtain a
-    /// state blob before unloading.
+    /// Dispatch to the inner plugin's `prepare_for_live_reload`.
+    /// The steward performs no live reload and does not call this.
     pub async fn prepare_for_live_reload(
         &self,
     ) -> Result<Option<StateBlob>, PluginError> {
@@ -124,9 +123,8 @@ impl AdmittedHandle {
         }
     }
 
-    /// Dispatch to the inner plugin's `load_with_state`. Used by the
-    /// admission engine's Live-mode reload path after the previous
-    /// instance was unloaded.
+    /// Dispatch to the inner plugin's `load_with_state`. The
+    /// steward performs no live reload and does not call this.
     pub async fn load_with_state(
         &mut self,
         ctx: &LoadContext,

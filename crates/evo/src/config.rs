@@ -725,6 +725,14 @@ pub struct PluginsSection {
 /// `<dir>/rejected/<reason-slug>/<filename>` plus a sibling
 /// `.reason.txt` file describing the failure.
 ///
+/// Bundles are extracted under `<plugin_data_root>/.stage-work`,
+/// which only the steward's user can enter, never inside `dir`. A
+/// bundle may extract to at most 256 MiB, all its files together;
+/// one that would extract to more is rejected (`extract-failed`).
+/// The watcher follows no symlink inside `dir`: a symlink at
+/// `rejected/` or at a reason directory is refused and the archive
+/// stays staged, and one at a reason file is replaced by the file.
+///
 /// Setting `dir` to a path that is not writable by the steward
 /// service user means the watcher cannot consume / move
 /// archives; operator setup must grant the steward user write
@@ -736,6 +744,10 @@ pub struct PluginsStageConfig {
     /// `<plugin_data_root>/stage`. Setting this to a path
     /// outside `plugin_data_root` is supported; the watcher
     /// reads from this directory regardless of where it sits.
+    /// It must not contain `plugin_data_root`: a bundle is
+    /// refused (`internal-error`) when the extraction directory
+    /// would lie inside it. The plugin-registry update source and
+    /// `install_plugin_from_url` stage the bundles they fetch here.
     #[serde(default = "default_plugins_stage_dir")]
     pub dir: PathBuf,
     /// Polling interval in seconds. Default: 1 second.

@@ -589,12 +589,10 @@ enum AdminSub {
         socket: PathBuf,
     },
     /// Reload one plugin. Drives the steward's reload_plugin op,
-    /// which dispatches to Live or Restart mode per the plugin's
-    /// manifest `lifecycle.hot_reload`. For OOP Live, the
-    /// framework calls prepare_for_live_reload on the running
-    /// instance, spawns a successor from the recorded bundle
-    /// directory, and calls load_with_state on the successor with
-    /// the blob the prior instance returned.
+    /// which dispatches on the plugin's manifest `lifecycle.mode`:
+    /// frozen refuses, reactive-only acknowledges without
+    /// teardown, and reload-cleanable unloads the plugin and
+    /// admits it again from its bundle directory.
     ReloadPlugin {
         /// Canonical name of the plugin to reload.
         plugin: String,
@@ -606,13 +604,11 @@ enum AdminSub {
         socket: PathBuf,
     },
     /// Operator-gestured plugin reload via the lifecycle
-    /// coordinator. Distinct from `reload-plugin`: this routes
-    /// through the new per-plugin `lifecycle.mode` surface
-    /// (`reactive-only` / `reload-cleanable` / `frozen`),
-    /// emitting an OperatorGesture reload request the
-    /// admission-engine integration consumes. The legacy
-    /// `reload-plugin` continues to serve the
-    /// `lifecycle.hot_reload` Live / Restart mechanisms.
+    /// coordinator. A route distinct from `reload-plugin`, with the
+    /// same dispatch: it emits an OperatorGesture reload request
+    /// that the admission engine dispatches on the plugin's
+    /// `lifecycle.mode` (`reactive-only` / `reload-cleanable` /
+    /// `frozen`).
     PluginReload {
         /// Canonical plugin name.
         plugin: String,

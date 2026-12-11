@@ -1454,7 +1454,19 @@ fn plugin_error_to_frame(
         };
     }
     let class = plugin_error_class(&err);
-    error_frame(v, cid, plugin, class, format!("{err}"))
+    // A plain Permanent, Transient or Unauthorized crosses as its bare
+    // message, like the coded variants: the frame's class already says
+    // what the Display prefix would, and the steward restores the
+    // variant from the class, whose Display adds the prefix once.
+    // Sending the Display here put the prefix on twice by the time it
+    // reached a client.
+    let message = match err {
+        PluginError::Permanent(message)
+        | PluginError::Transient(message)
+        | PluginError::Unauthorized(message) => message,
+        other => format!("{other}"),
+    };
+    error_frame(v, cid, plugin, class, message)
 }
 
 /// Map a plugin-side error to its cross-boundary class.
@@ -7531,6 +7543,53 @@ mod tests {
                 );
             }
             other => panic!("expected an Error frame, got {other:?}"),
+        }
+    }
+
+    /// A plain `Permanent` frames its bare message; the class says
+    /// it is permanent, and the steward's restored `Permanent`
+    /// prefixes it once.
+    #[test]
+    fn permanent_error_frame_carries_the_bare_message() {
+        let frame = plugin_error_to_frame(
+            1,
+            42,
+            "org.test.x",
+            PluginError::Permanent("backup schema 9 is unreadable".into()),
+        );
+        match frame {
+            WireFrame::Error { class, message, .. } => {
+                assert_eq!(class, ErrorClass::ContractViolation);
+                assert_eq!(message, "backup schema 9 is unreadable");
+            }
+            other => panic!("expected Error frame, got {other:?}"),
+        }
+    }
+
+    /// Transient and Unauthorized cross bare too: their class says
+    /// what their Display prefix would, and the steward rebuilds the
+    /// variant from it.
+    #[test]
+    fn transient_and_unauthorized_frames_carry_the_bare_message() {
+        for (err, expected_class, expected_message) in [
+            (
+                PluginError::Transient("the share is busy".into()),
+                ErrorClass::Transient,
+                "the share is busy",
+            ),
+            (
+                PluginError::Unauthorized("sign in first".into()),
+                ErrorClass::PermissionDenied,
+                "sign in first",
+            ),
+        ] {
+            match plugin_error_to_frame(1, 42, "org.test.x", err) {
+                WireFrame::Error { class, message, .. } => {
+                    assert_eq!(class, expected_class);
+                    assert_eq!(message, expected_message);
+                }
+                other => panic!("expected Error frame, got {other:?}"),
+            }
         }
     }
 

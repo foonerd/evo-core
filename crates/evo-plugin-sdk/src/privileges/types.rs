@@ -99,14 +99,22 @@ pub struct RequiredBinary {
     /// Binary name as it appears on PATH (no path components).
     pub name: String,
     /// Optional minimum acceptable version, semver-shaped.
+    /// Recorded for operators and tools; the parity gate checks
+    /// presence only and does not compare it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
-    /// What happens when the binary is missing or below min_version.
+    /// What the surface does when the binary fails, or goes
+    /// missing after admission. A binary absent at install or
+    /// admission is not a mode the surface chooses: with
+    /// `has_os_dependencies: true` the parity gate refuses the
+    /// surface, so this text cannot describe a warning or a
+    /// degraded admission.
     pub failure_mode: String,
 }
 
-/// Read-only verification commands run as the surface's declared
-/// service identity.
+/// Read-only commands that confirm, on a host, that the contract is
+/// satisfied. `evo-plugin-tool privileges check` runs them as the user
+/// running the tool; install and admission do not run them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verification {

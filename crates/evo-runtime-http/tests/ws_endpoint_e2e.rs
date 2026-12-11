@@ -24,7 +24,7 @@ use evo_projection_core::{
 use evo_projection_ws::{IncomingFrame, OutgoingFrame, ResponseOutcome};
 use evo_runtime_http::{
     build_router, serve_https, DispatchError, Dispatcher, HttpsListenerConfig,
-    NoopAuditSink, Principal,
+    NoopAuditSink, Principal, SubscriptionDispatcher, SubscriptionOpened,
 };
 use evo_tls_certs::{generate_device_ca, DeviceCaConfig, LeafConfig};
 use evo_witness::WitnessChain;
@@ -72,6 +72,12 @@ fn schema() -> Vec<WireOp> {
             AuditTiming::OnSuccess,
             "list plugins",
         ),
+        WireOp::new(
+            WireOpId::new("subscribe_ticks").unwrap(),
+            CapabilityRequirement::None,
+            AuditTiming::None,
+            "a subscription the tests refuse",
+        ),
     ]
 }
 
@@ -118,6 +124,55 @@ impl Dispatcher for RefusingDispatcher {
     }
 }
 
+/// Refuses every op as the framework refuses a plugin's own
+/// `Permanent` error: a 400 whose envelope carries the plugin's
+/// message and no subclass.
+struct ReasonDispatcher;
+
+const REASON: &str = "backup schema 9 is newer than this device reads";
+
+#[async_trait]
+impl Dispatcher for ReasonDispatcher {
+    async fn dispatch(
+        &self,
+        _op_id: &WireOpId,
+        _payload: Value,
+        _principal: &Principal,
+    ) -> Result<Value, DispatchError> {
+        Err(DispatchError::Refused {
+            status: http::StatusCode::BAD_REQUEST,
+            body: serde_json::json!({
+                "error": { "class": "contract_violation", "message": REASON }
+            }),
+        })
+    }
+}
+
+/// Refuses every subscription with the framework's error envelope,
+/// carrying `message` when given.
+struct RefusingSubscriptions {
+    message: Option<&'static str>,
+}
+
+#[async_trait]
+impl SubscriptionDispatcher for RefusingSubscriptions {
+    async fn subscribe(
+        &self,
+        _op_id: &WireOpId,
+        _payload: Value,
+        _principal: &Principal,
+    ) -> Result<SubscriptionOpened, DispatchError> {
+        let mut error = serde_json::json!({ "class": "permission_denied" });
+        if let Some(m) = self.message {
+            error["message"] = Value::from(m);
+        }
+        Err(DispatchError::Refused {
+            status: http::StatusCode::FORBIDDEN,
+            body: serde_json::json!({ "error": error }),
+        })
+    }
+}
+
 async fn boot() -> (
     SocketAddr,
     Arc<Observatory>,
@@ -134,6 +189,26 @@ async fn boot() -> (
 /// router + observatory wiring cannot drift between tests.
 async fn boot_with(
     dispatcher: Arc<dyn Dispatcher>,
+) -> (
+    SocketAddr,
+    Arc<Observatory>,
+    Arc<WitnessChain>,
+    BearerTokenIssuer,
+    String,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    boot_with_subscriptions(
+        dispatcher,
+        evo_runtime_http::NoopSubscriptionDispatcher::shared(),
+    )
+    .await
+}
+
+/// [`boot_with`], with the subscription dispatcher given too.
+async fn boot_with_subscriptions(
+    dispatcher: Arc<dyn Dispatcher>,
+    subscriptions: Arc<dyn SubscriptionDispatcher>,
 ) -> (
     SocketAddr,
     Arc<Observatory>,
@@ -166,7 +241,7 @@ async fn boot_with(
         &schema(),
         "/api/v1",
         dispatcher,
-        evo_runtime_http::NoopSubscriptionDispatcher::shared(),
+        subscriptions,
         validator,
         NoopAuditSink::shared(),
         Some(Arc::clone(&observatory)),
@@ -575,6 +650,100 @@ async fn ws_refusal_frame_carries_the_subclass() {
     let _ = ws.close(None).await;
     shutdown.notify_waiters();
     let _ = join.await;
+}
+
+/// The reason a refusal carries reaches the WS frame. The glass
+/// paints `message`; it used to read `refused: 400 Bad Request` and
+/// nothing else, because the envelope died at the endpoint.
+#[tokio::test]
+async fn ws_refusal_frame_carries_the_reason() {
+    let (addr, _obs, _chain, issuer, ca_pem, shutdown, join) =
+        boot_with(Arc::new(ReasonDispatcher)).await;
+    let token = issuer
+        .issue(CapabilitySet::default(), DEFAULT_TOKEN_TTL_MS, now_ms())
+        .unwrap();
+    let mut ws = open_ws(addr, &ca_pem, &token.encode()).await;
+    let req = IncomingFrame::Request {
+        request_id: 11,
+        op: "describe_capabilities".to_string(),
+        payload: serde_json::json!({}),
+    };
+    ws.send(Message::Text(serde_json::to_string(&req).unwrap()))
+        .await
+        .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    let body = match msg {
+        Message::Text(t) => t,
+        other => panic!("expected text, got {other:?}"),
+    };
+    let raw: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(raw["outcome"]["outcome"], "err");
+    assert_eq!(raw["outcome"]["code"], "refused");
+    assert_eq!(
+        raw["outcome"]["message"],
+        format!("refused: 400 Bad Request: {REASON}"),
+        "{body}"
+    );
+    assert!(raw["outcome"].get("subclass").is_none(), "{body}");
+    let _ = ws.close(None).await;
+    shutdown.notify_waiters();
+    let _ = join.await;
+}
+
+/// Subscribe once over a fresh socket and return the
+/// `SubscriptionEnded` reason the refusal produces.
+async fn refused_subscription_reason(message: Option<&'static str>) -> String {
+    let (addr, _obs, _chain, issuer, ca_pem, shutdown, join) =
+        boot_with_subscriptions(
+            Arc::new(EchoDispatcher),
+            Arc::new(RefusingSubscriptions { message }),
+        )
+        .await;
+    let token = issuer
+        .issue(CapabilitySet::default(), DEFAULT_TOKEN_TTL_MS, now_ms())
+        .unwrap();
+    let mut ws = open_ws(addr, &ca_pem, &token.encode()).await;
+    let sub = IncomingFrame::Subscribe {
+        subscription_id: "s1".to_string(),
+        op: "subscribe_ticks".to_string(),
+        payload: serde_json::json!({}),
+    };
+    ws.send(Message::Text(serde_json::to_string(&sub).unwrap()))
+        .await
+        .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    let body = match msg {
+        Message::Text(t) => t,
+        other => panic!("expected text, got {other:?}"),
+    };
+    let raw: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(raw["frame_type"], "subscription_ended", "{body}");
+    assert_eq!(raw["subscription_id"], "s1", "{body}");
+    let _ = ws.close(None).await;
+    shutdown.notify_waiters();
+    let _ = join.await;
+    raw["reason"].as_str().unwrap_or_default().to_string()
+}
+
+/// A refused subscription ends with the refusal's status and reason,
+/// read the same way as a refused request's frame message.
+#[tokio::test]
+async fn ws_refused_subscription_ends_with_the_reason() {
+    assert_eq!(
+        refused_subscription_reason(Some("subscribe_ticks: step-up required"))
+            .await,
+        "refused: 403 Forbidden: subscribe_ticks: step-up required"
+    );
+}
+
+/// A refused subscription whose envelope carries no message ends with
+/// the status alone, prefixed once.
+#[tokio::test]
+async fn ws_refused_subscription_without_a_reason_is_prefixed_once() {
+    assert_eq!(
+        refused_subscription_reason(None).await,
+        "refused: 403 Forbidden"
+    );
 }
 
 /// A refusal the framework did NOT subclass must not grow one.

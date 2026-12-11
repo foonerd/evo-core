@@ -1,22 +1,16 @@
-# Synthetic live-reload plugin — RAISED-CAP manifest variant.
+# Synthetic reload plugin — RAISED-CAP manifest variant.
 #
 # Identical to manifests/synthetic-reload-plugin/manifest.oop.toml
 # except for two fields: `[plugin].name` is the raised-cap variant
-# identity, and `[lifecycle].live_blob_max` is set to 32 MiB so the
-# framework allows state blobs above the default 16 MiB cap (still
-# below the 64 MiB hard ceiling).
+# identity, and `[lifecycle].live_blob_max` is set to 32 MiB, a
+# field the steward parses and does not read.
 #
-# Used by `T2.hot-reload-blob-size-cap` to demonstrate that the
-# per-plugin live_blob_max raises the soft cap. The same plugin
-# binary serves both manifests; a systemd drop-in passes
+# The same plugin binary serves both manifests; a systemd drop-in passes
 # `EVO_ACCEPTANCE_RELOAD_PLUGIN_NAME` so the plugin's
 # `Plugin::describe()` matches `[plugin].name` here.
 
 [plugin]
-# 52 characters. The framework's live-reload successor socket
-# path uses a `.lr.{6-hex-suffix}.sock` scheme that fits plugin
-# names up to 70 chars within Linux's SUN_PATH_MAX bound (see
-# `admission::live_reload_successor_socket_path`).
+# 52 characters.
 name = "org.evoframework.acceptance.reload-plugin-raised-cap"
 version = "0.1.0"
 contract = 1

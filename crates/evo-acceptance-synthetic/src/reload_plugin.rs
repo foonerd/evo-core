@@ -1,26 +1,28 @@
 // Copyright (c) 2026 Just a Nerd
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Synthetic live-reload plugin.
+//! Synthetic reload plugin.
 //!
-//! Declares `lifecycle.hot_reload = "live"` so the steward's
-//! `reload_plugin` dispatches to the OOP Live path. On every
-//! call, the plugin appends one line to
-//! `{state_dir}/reload-events.log`:
+//! Declares `lifecycle.hot_reload = "live"` and implements
+//! `prepare_for_live_reload` / `load_with_state`, appending one
+//! line to `{state_dir}/reload-events.log` per call:
 //!
-//! - `event=load` on initial cold load (no prior state).
-//! - `event=load_with_state schema=N payload_len=M` on the
-//!   successor's `load_with_state` after a Live reload.
+//! - `event=load` on a cold load (no prior state).
+//! - `event=load_with_state schema=N payload_len=M` when a load
+//!   carries state.
 //! - `event=prepare schema=N payload_len=M` whenever
 //!   `prepare_for_live_reload` runs.
 //! - `event=unload` on shutdown.
 //!
 //! The blob payload is the literal ASCII bytes
 //! `reload-witness:<n>` where `<n>` is the number of `load`
-//! plus `load_with_state` calls observed so far. The acceptance
-//! scenario reloads the plugin once and asserts the log shows
-//! the prepare → load_with_state round-trip with matching
-//! schema_version + payload_len.
+//! plus `load_with_state` calls observed so far.
+//!
+//! The steward performs no live reload. A reload dispatches on
+//! `lifecycle.mode`, which this plugin's manifests leave at the
+//! default, `frozen`, and `hot_reload` is not read; no reload
+//! calls `prepare_for_live_reload` or hands a blob to
+//! `load_with_state`.
 
 use evo_plugin_sdk::contract::{
     BuildInfo, HealthReport, LoadContext, Plugin, PluginDescription,
@@ -38,9 +40,8 @@ pub const MANIFEST_TOML: &str =
 
 /// Embedded OOP manifest (raised-cap variant). Same plugin
 /// binary, different `[plugin].name`, and
-/// `lifecycle.live_blob_max = 33554432` (32 MiB) so the framework
-/// admits state blobs above the default 16 MiB soft cap. Used by
-/// `T2.hot-reload-blob-size-cap`.
+/// `lifecycle.live_blob_max = 33554432` (32 MiB), a field the
+/// steward parses and does not read.
 pub const MANIFEST_TOML_RAISED_CAP: &str = include_str!(
     "../manifests/synthetic-reload-plugin-raised-cap/manifest.oop.toml"
 );
@@ -106,8 +107,8 @@ fn build_state_payload(
     payload
 }
 
-/// Synthetic respondent that participates in the Live-reload
-/// handover and records every lifecycle call.
+/// Synthetic respondent that implements the live-reload methods
+/// and records every lifecycle call.
 #[derive(Default)]
 pub struct ReloadPlugin {
     state_dir: Mutex<Option<PathBuf>>,

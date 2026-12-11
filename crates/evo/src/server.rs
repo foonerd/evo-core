@@ -624,13 +624,11 @@ enum ClientRequest {
     },
     /// Operator-issued plugin reload. Drives the
     /// [`AdmissionEngine::reload_plugin`] entry point, which
-    /// dispatches to Live or Restart mode per the plugin's
-    /// manifest `lifecycle.hot_reload` policy. For OOP Live, the
-    /// framework calls `prepare_for_live_reload` on the running
-    /// instance, spawns a successor from the recorded bundle
-    /// directory, and calls `load_with_state` on the successor
-    /// with the blob the prior instance returned. Capability-
-    /// gated by `plugins_admin`.
+    /// dispatches on the plugin's `lifecycle.mode`: `frozen`
+    /// refuses, `reactive-only` acknowledges without teardown,
+    /// and `reload-cleanable` unloads the plugin and admits it
+    /// again from its bundle directory. No reload carries state.
+    /// Capability-gated by `plugins_admin`.
     ReloadPlugin {
         /// Canonical name of the plugin to reload.
         plugin: String,
@@ -4564,11 +4562,9 @@ enum ClientResponse {
         handle_id: String,
     },
     /// Successful response to [`ClientRequest::ReloadPlugin`].
-    /// The lifecycle happenings (`PluginLiveReloadStarted`,
-    /// `PluginLiveReloadCompleted` / `PluginLiveReloadFailed`,
-    /// or the unload + admit pair under Restart mode) carry the
-    /// observable details; this response just confirms the
-    /// reload completed without error.
+    /// The `PluginReloadDispatched` happening carries the dispatch
+    /// decision; this response confirms the reload completed
+    /// without error.
     PluginReloaded {
         /// Always `true`; the distinctive top-level key.
         plugin_reload: bool,
@@ -9943,6 +9939,10 @@ pub struct Server {
     /// as `admitted`); the shipped binary populates this from
     /// `config.plugins.bundled_roots`.
     bundled_roots: Vec<PathBuf>,
+    /// Directory `install_plugin_from_url` stages bundles to: the
+    /// directory the stage watcher polls. `None` stages to
+    /// `<plugin_data_root>/stage`.
+    plugin_stage_dir: Option<PathBuf>,
     /// Plugin-profile store backing the operator-facing
     /// profile ops (`put_plugin_profile` /
     /// `get_plugin_profile` / `list_plugin_profiles` /
@@ -10234,6 +10234,7 @@ impl Server {
             active_ui_selection_runtime: None,
             wizard_runtime: None,
             bundled_roots: Vec::new(),
+            plugin_stage_dir: None,
             plugin_profile_store: None,
             admission_policy_store: None,
             capability_grant_store: None,
@@ -10471,6 +10472,7 @@ impl Server {
             gateway_registry: self.gateway_registry.clone(),
             update_registry: self.update_registry.clone(),
             restart_coordinator: self.restart_coordinator.clone(),
+            plugin_stage_dir: self.plugin_stage_dir.clone(),
         }
     }
 
@@ -10642,6 +10644,15 @@ impl Server {
     /// list (the default) disables the policy.
     pub fn with_bundled_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.bundled_roots = roots;
+        self
+    }
+
+    /// Builder-style setter for the directory
+    /// `install_plugin_from_url` stages bundles to. Pass the
+    /// directory the stage watcher polls (`[plugins.stage] dir`).
+    /// Unset, the op stages to `<plugin_data_root>/stage`.
+    pub fn with_plugin_stage_dir(mut self, dir: PathBuf) -> Self {
+        self.plugin_stage_dir = Some(dir);
         self
     }
 
@@ -11999,6 +12010,9 @@ pub struct SubstrateHandles {
     /// Restart coordinator backing the operator-gestured
     /// process-restart verb.
     pub restart_coordinator: Option<Arc<crate::restart::RestartCoordinator>>,
+    /// Directory `install_plugin_from_url` stages bundles to.
+    /// `None` stages to `<plugin_data_root>/stage`.
+    pub plugin_stage_dir: Option<PathBuf>,
 }
 
 /// Dispatch a parsed non-streaming request to produce a
@@ -12080,6 +12094,7 @@ async fn dispatch_request(
         gateway_registry,
         update_registry,
         restart_coordinator,
+        plugin_stage_dir,
     } = handles;
     let prompt_ledger = prompt_ledger.as_ref();
     let appointments = appointments.as_ref();
@@ -12682,6 +12697,7 @@ async fn dispatch_request(
                 auth_session_store,
                 lifecycle_ledger,
                 conn,
+                plugin_stage_dir.as_deref(),
                 url,
                 signature_pin,
                 step_up_token.map(str::to_owned),
@@ -16482,6 +16498,7 @@ async fn handle_install_plugin_from_url(
     auth_session_store: &Arc<crate::auth::AuthSessionStore>,
     lifecycle_ledger: Option<&Arc<crate::ledger::LedgerPrimitive>>,
     conn: &ConnectionState,
+    stage_dir: Option<&Path>,
     url: String,
     signature_pin: Option<String>,
     step_up_token: Option<String>,
@@ -16528,13 +16545,16 @@ async fn handle_install_plugin_from_url(
         };
     }
 
-    // The stage directory lives under the engine's plugin data
-    // root. We hold the engine lock briefly to read the path,
-    // then release it before the (potentially long) HTTPS
-    // fetch.
-    let stage_dir = {
-        let guard = engine.lock().await;
-        guard.plugin_data_root().join("stage")
+    // The directory the stage watcher polls, as the server was
+    // given it. Unset, it is `<plugin_data_root>/stage`, read
+    // under the engine lock, which is released before the
+    // (potentially long) HTTPS fetch.
+    let stage_dir = match stage_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            let guard = engine.lock().await;
+            guard.plugin_data_root().join("stage")
+        }
     };
 
     // Make sure the stage directory exists. The framework's
@@ -16688,15 +16708,19 @@ fn fetch_url_to_stage(
         })
         .collect::<String>();
     let staged_filename = format!("{safe_stem}.{timestamp_ms}{extension}");
-    let staged_path = stage_dir.join(staged_filename);
 
-    std::fs::write(&staged_path, &body).map_err(|e| {
-        (
-            "stage_write_failed",
-            format!("writing staged bundle {}: {e}", staged_path.display()),
-        )
-    })?;
-    Ok(staged_path)
+    // Whoever may drop bundles may write the stage directory, so
+    // the file is created without following a symlink there.
+    crate::plugin_stage::write_staged_file(stage_dir, &staged_filename, &body)
+        .map_err(|e| {
+            (
+                "stage_write_failed",
+                format!(
+                    "writing staged bundle {}: {e}",
+                    stage_dir.join(&staged_filename).display()
+                ),
+            )
+        })
 }
 
 /// Recognise the archive extension on a URL's last path
@@ -25253,6 +25277,19 @@ async fn handle_apply_update(
         Ok(outcome) => ClientResponse::UpdateApplied {
             update_applied: true,
             outcome,
+        },
+        Err(
+            e @ crate::updates::UpdateRegistryError::SourceFailed {
+                error:
+                    evo_plugin_sdk::update::UpdateError::UpgradeNotSupported(_),
+                ..
+            },
+        ) => ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::ContractViolation,
+                format!("apply_update: {e}"),
+            )
+            .with_subclass("upgrade_not_supported"),
         },
         Err(e) => ClientResponse::Error {
             error: ApiError::new(
@@ -38616,6 +38653,7 @@ mod tests {
             &store,
             None,
             &conn,
+            None,
             "https://example.invalid/bundle.tar.gz".to_string(),
             None,
             None,
@@ -38632,6 +38670,131 @@ mod tests {
             }
             other => panic!("expected PermissionDenied, got {other:?}"),
         }
+    }
+
+    /// Answer one HTTP request on a loopback port with `body`;
+    /// returns a URL for it.
+    fn serve_bundle_once(body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = s.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+        });
+        format!("http://{addr}/bundle.tar.gz")
+    }
+
+    #[test]
+    fn a_bundle_from_a_url_is_not_staged_through_a_planted_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, b"original").unwrap();
+        // A staged name carries the millisecond it was written:
+        // plant a link at every name the next few seconds can
+        // produce, as whoever writes the stage directory can.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        for ms in now..now + 5000 {
+            std::os::unix::fs::symlink(
+                &outside,
+                stage.join(format!("bundle.{ms}.tar.gz")),
+            )
+            .unwrap();
+        }
+
+        let staged =
+            super::fetch_url_to_stage(&serve_bundle_once(b"bundle"), &stage)
+                .expect("staged");
+
+        assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+        let kind = std::fs::symlink_metadata(&staged).unwrap().file_type();
+        assert!(kind.is_file(), "{} is not a file", staged.display());
+        assert_eq!(std::fs::read(&staged).unwrap(), b"bundle");
+    }
+
+    #[tokio::test]
+    async fn install_plugin_from_url_stages_to_the_configured_stage_directory()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let data_root = root.path().join("plugins");
+        let configured = root.path().join("drop");
+        let engine =
+            Arc::new(AsyncMutex::new(crate::admission::AdmissionEngine::new(
+                crate::state::StewardState::for_tests(),
+                data_root.clone(),
+                PathBuf::new(),
+                None,
+                crate::config::PluginsSecurityConfig::default(),
+            )));
+        let mut conn = ConnectionState::new(PeerCredentials {
+            uid: Some(0),
+            gid: Some(0),
+        });
+        conn.granted_capabilities.insert("plugins_admin".into());
+        let store = Arc::new(crate::auth::AuthSessionStore::with_defaults());
+        // Nothing listens on the port, so the fetch fails after the
+        // stage directory is made.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let response = handle_install_plugin_from_url(
+            Some(&engine),
+            None,
+            &store,
+            None,
+            &conn,
+            Some(configured.as_path()),
+            format!("https://127.0.0.1:{port}/bundle.tar.gz"),
+            None,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(response, ClientResponse::Error { .. }),
+            "{response:?}"
+        );
+        assert!(configured.is_dir(), "configured stage directory not made");
+        assert!(!data_root.join("stage").exists());
+    }
+
+    #[tokio::test]
+    async fn the_server_hands_its_stage_directory_to_dispatch() {
+        let state = crate::state::StewardState::for_tests();
+        let projections = Arc::new(ProjectionEngine::new(
+            Arc::clone(&state.subjects),
+            Arc::clone(&state.relations),
+        ));
+        let router = Arc::new(PluginRouter::new(Arc::clone(&state)));
+        let server = Server::new(
+            PathBuf::from("/tmp/evo-stage-dir-tests-unused.sock"),
+            router,
+            Arc::clone(&state),
+            projections,
+        );
+        assert_eq!(server.substrate_handles().plugin_stage_dir, None);
+        let server =
+            server.with_plugin_stage_dir(PathBuf::from("/srv/evo/drop"));
+        assert_eq!(
+            server.substrate_handles().plugin_stage_dir,
+            Some(PathBuf::from("/srv/evo/drop"))
+        );
     }
 
     // ----- Track 4K projection join (presence + network) -----
@@ -38687,9 +38850,11 @@ mod tests {
         use base64::Engine;
         use ed25519_dalek::SigningKey;
         use evo_witness::{DomainStateOp, DomainWitness, NetworkEndpoint};
-        use rand_core::OsRng;
+        use rand_core::{OsRng, RngCore};
 
-        let key = SigningKey::generate(&mut OsRng);
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        let key = SigningKey::from_bytes(&secret);
         let endpoint = NetworkEndpoint {
             network_id: network_id.to_string(),
             address: address.to_string(),

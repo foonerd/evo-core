@@ -117,7 +117,9 @@ impl DistroFamily {
     /// `Custom` hint.
     ///
     /// Curated table — extend as new audio-domain reference
-    /// builds surface additional binaries.
+    /// builds surface additional binaries. The Debian arms name
+    /// the same package for each binary as the audio-reference
+    /// distribution's installer, which installs them.
     pub fn binary_to_package(&self, binary: &str) -> Option<&'static str> {
         match (self, binary) {
             // Audio-domain reference binaries (aligned with
@@ -139,6 +141,33 @@ impl DistroFamily {
             (Self::Debian, "smbd") => Some("samba"),
             (Self::Debian, "testparm") => Some("samba-common-bin"),
             (Self::Debian, "smbpasswd") => Some("samba-common-bin"),
+            // The systemd command-line tools ship in `systemd`.
+            (Self::Debian, "timedatectl") => Some("systemd"),
+            (Self::Debian, "hostnamectl") => Some("systemd"),
+            (Self::Debian, "journalctl") => Some("systemd"),
+            (Self::Debian, "systemd-run") => Some("systemd"),
+            (Self::Debian, "systemd-mount") => Some("systemd"),
+            (Self::Debian, "systemd-umount") => Some("systemd"),
+            (Self::Debian, "iw") => Some("iw"),
+            (Self::Debian, "rfkill") => Some("rfkill"),
+            (Self::Debian, "showmount") => Some("nfs-common"),
+            (Self::Debian, "fuser") => Some("psmisc"),
+            (Self::Debian, "sudo") => Some("sudo"),
+            (Self::Debian, "visudo") => Some("sudo"),
+            (Self::Debian, "bluetoothctl") => Some("bluez"),
+            (Self::Debian, "avahi-daemon") => Some("avahi-daemon"),
+            (Self::Debian, "nmbd") => Some("samba"),
+            (Self::Debian, "tee") => Some("coreutils"),
+            (Self::Debian, "cat") => Some("coreutils"),
+            (Self::Debian, "lsblk") => Some("util-linux"),
+            (Self::Debian, "findmnt") => Some("util-linux"),
+            (Self::Debian, "blockdev") => Some("util-linux"),
+            (Self::Debian, "fsck.vfat") => Some("dosfstools"),
+            (Self::Debian, "fsck.exfat") => Some("exfatprogs"),
+            (Self::Debian, "ntfs-3g") => Some("ntfs-3g"),
+            (Self::Debian, "ntfsfix") => Some("ntfs-3g"),
+            (Self::Debian, "e2fsck") => Some("e2fsprogs"),
+            (Self::Debian, "eject") => Some("eject"),
 
             (Self::Fedora, "aplay") => Some("alsa-utils"),
             (Self::Fedora, "amixer") => Some("alsa-utils"),
@@ -542,6 +571,67 @@ mod tests {
             DistroFamily::Arch.binary_to_package("mount.cifs"),
             Some("cifs-utils")
         );
+    }
+
+    /// Every binary the audio-reference distribution's installer
+    /// maps to a Debian package, with that package. A remedy that
+    /// names another package would send the operator to install
+    /// something the installer does not.
+    const DEBIAN_INSTALLER_MAP: &[(&str, &str)] = &[
+        ("aplay", "alsa-utils"),
+        ("amixer", "alsa-utils"),
+        ("mpc", "mpc"),
+        ("mpd", "mpd"),
+        ("curl", "curl"),
+        ("ffmpeg", "ffmpeg"),
+        ("systemctl", "systemd"),
+        ("timedatectl", "systemd"),
+        ("hostnamectl", "systemd"),
+        ("journalctl", "systemd"),
+        ("systemd-run", "systemd"),
+        ("systemd-mount", "systemd"),
+        ("systemd-umount", "systemd"),
+        ("nmcli", "network-manager"),
+        ("iw", "iw"),
+        ("rfkill", "rfkill"),
+        ("smbclient", "smbclient"),
+        ("mount.cifs", "cifs-utils"),
+        ("mount.nfs", "nfs-common"),
+        ("showmount", "nfs-common"),
+        ("fuser", "psmisc"),
+        ("visudo", "sudo"),
+        ("bluetoothctl", "bluez"),
+        ("avahi-browse", "avahi-utils"),
+        ("avahi-daemon", "avahi-daemon"),
+        ("smbd", "samba"),
+        ("nmbd", "samba"),
+        ("testparm", "samba-common-bin"),
+        ("smbpasswd", "samba-common-bin"),
+        ("sudo", "sudo"),
+        ("tee", "coreutils"),
+        ("cat", "coreutils"),
+        ("lsblk", "util-linux"),
+        ("findmnt", "util-linux"),
+        ("blockdev", "util-linux"),
+        ("fsck.vfat", "dosfstools"),
+        ("fsck.exfat", "exfatprogs"),
+        ("ntfs-3g", "ntfs-3g"),
+        ("ntfsfix", "ntfs-3g"),
+        ("e2fsck", "e2fsprogs"),
+        ("eject", "eject"),
+    ];
+
+    #[test]
+    fn debian_map_names_the_installers_package_for_every_binary() {
+        let wrong: Vec<String> = DEBIAN_INSTALLER_MAP
+            .iter()
+            .filter_map(|(binary, package)| {
+                let got = DistroFamily::Debian.binary_to_package(binary);
+                (got != Some(*package))
+                    .then(|| format!("{binary}: {got:?}, installer {package}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

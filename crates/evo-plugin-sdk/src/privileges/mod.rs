@@ -5,10 +5,12 @@
 //!
 //! Each plugin / framework surface ships a `privileges.yaml` declaring its
 //! capability intent, required binaries / kernel modules / system services,
-//! verification commands, and per-distribution host provisioning. The
-//! framework's admission gate refuses to admit a surface whose declared
-//! contract diverges from the host's actual provisioning in either
-//! direction (under-provisioning OR over-provisioning).
+//! verification commands, and per-distribution host provisioning. Install
+//! and admission refuse a surface whose record does not parse or validate,
+//! or which declares `has_os_dependencies: true` while a declared required
+//! binary or system service is absent from the host. They do not compare
+//! `host_provisioning` with the host, do not refuse a host provisioned
+//! beyond the record, and do not run the verification commands.
 //!
 //! The shipped JSON Schema at `schemas/privileges.v1.json` is the canonical
 //! contract for IDE / external tooling. The Rust types here, together with
