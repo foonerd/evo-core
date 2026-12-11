@@ -157,10 +157,12 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
+    use rand_core::{OsRng, RngCore};
 
     fn fresh_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        SigningKey::from_bytes(&secret)
     }
 
     fn endpoint(network_id: &str, address: &str, port: u16) -> NetworkEndpoint {

@@ -2369,8 +2369,8 @@ pub fn multiroom_clear_role(
 
 /// Run the `plugin-reload <plugin>` subcommand routing
 /// through the lifecycle coordinator's operator-gesture path.
-/// Distinct from `reload-plugin` (legacy `lifecycle.hot_reload`
-/// surface): emits a `PluginReloadRequested` event with
+/// A route distinct from `reload-plugin`, with the same dispatch:
+/// emits a `PluginReloadRequested` event with
 /// `ReloadSource::OperatorGesture` for the admission-engine
 /// integration to consume.
 pub fn plugin_reload_coord(

@@ -834,11 +834,10 @@ pub fn canonical_schema() -> Vec<WireOp> {
          unreachable peer; 30 s deadline; first-carrier-wins.",
     );
 
-    // Plugin-lifecycle operator gestures. Distinct from the legacy
-    // `reload_plugin` (which serves `lifecycle.hot_reload` Live /
-    // Restart mechanisms): these route through the per-plugin
-    // `lifecycle.mode` surface (`reactive-only` / `reload-cleanable`
-    // / `frozen`).
+    // Plugin-lifecycle operator gestures. A route distinct from
+    // `reload_plugin` (through the lifecycle coordinator); both
+    // dispatch on the per-plugin `lifecycle.mode` (`reactive-only`
+    // / `reload-cleanable` / `frozen`).
     s.step_up(
         "plugin_reload",
         "plugins_admin",

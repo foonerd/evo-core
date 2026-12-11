@@ -1368,13 +1368,11 @@ pub enum Happening {
     },
     /// Live hot-reload of a plugin has begun.
     ///
-    /// Emitted when the framework starts a Live reload of a
-    /// plugin whose manifest declares `lifecycle.hot_reload =
-    /// "live"`. The framework calls `prepare_for_live_reload`
-    /// on the running plugin, unloads it, then re-instantiates
-    /// it with the carried `StateBlob`. Pairs with exactly one
-    /// of `PluginLiveReloadCompleted` or `PluginLiveReloadFailed`
-    /// for the same `plugin` + `to_version`.
+    /// Not emitted: the steward performs no live reload. A reload
+    /// dispatches on the plugin's `lifecycle.mode` and reports its
+    /// decision as `PluginReloadDispatched`. The variant stays in
+    /// the vocabulary so consumers built against it still decode
+    /// the stream.
     PluginLiveReloadStarted {
         /// Canonical name of the plugin being reloaded.
         plugin: String,
@@ -1388,10 +1386,8 @@ pub enum Happening {
     },
     /// Live hot-reload of a plugin completed successfully.
     ///
-    /// Emitted after `load_with_state` returns Ok. The plugin
-    /// is now serving requests on the new code with the carried
-    /// state. `state_blob_bytes` is `0` when the previous
-    /// instance returned `None` from `prepare_for_live_reload`.
+    /// Not emitted: the steward performs no live reload (see
+    /// `PluginLiveReloadStarted`).
     PluginLiveReloadCompleted {
         /// Canonical name of the plugin reloaded.
         plugin: String,
@@ -1459,12 +1455,11 @@ pub enum Happening {
     /// publishes (file-watcher TOML edit or operator wire-op
     /// gesture). The `mode` field names the plugin's declared
     /// `[lifecycle] mode`; the `outcome` field names the action
-    /// the dispatcher took. Reload-cleanable plugins emit this
-    /// once on receipt followed by the existing
-    /// `PluginLiveReloadStarted` / `PluginLiveReloadCompleted` /
-    /// `PluginLiveReloadFailed` trio for the teardown +
-    /// re-admit cycle. Frozen and reactive-only plugins emit
-    /// only this happening; no teardown work runs.
+    /// the dispatcher took. Every mode emits this once, and no
+    /// live-reload happening follows: a reload-cleanable plugin's
+    /// teardown and re-admission run as an ordinary unload and
+    /// admission. Frozen and reactive-only plugins have nothing
+    /// torn down.
     ///
     /// `outcome` values:
     /// - `refused_frozen`: plugin's manifest declares
@@ -1478,9 +1473,9 @@ pub enum Happening {
     ///   directly; substrate wire ops are the actuation path.
     /// - `teardown_and_readmit_started`: plugin declares
     ///   `lifecycle.mode = "reload-cleanable"`; teardown +
-    ///   re-admit cycle is starting. Subsequent
-    ///   `PluginLiveReload*` happenings carry the cycle
-    ///   outcome.
+    ///   re-admit cycle is starting. A failed re-admission is
+    ///   returned to the caller (and logged by the dispatcher
+    ///   for a file-watcher reload).
     /// - `no_manifest_recorded`: plugin was admitted
     ///   programmatically without a recorded manifest (no
     ///   `[lifecycle]` source); reload is unsupported and no
@@ -1696,14 +1691,8 @@ pub enum Happening {
     },
     /// Live hot-reload of a plugin failed.
     ///
-    /// Emitted when any stage of the Live-reload sequence fails.
-    /// `rolled_back = true` indicates the previous plugin instance
-    /// is still serving requests (failure happened during
-    /// `prepare_for_live_reload`, before unload). `rolled_back =
-    /// false` indicates the previous instance was unloaded and
-    /// the fresh load failed; the plugin is no longer admitted
-    /// and operators must re-install or fall back to Restart
-    /// reload.
+    /// Not emitted: the steward performs no live reload (see
+    /// `PluginLiveReloadStarted`).
     PluginLiveReloadFailed {
         /// Canonical name of the plugin whose reload failed.
         plugin: String,
@@ -4282,8 +4271,7 @@ impl Happening {
             // Lifecycle dispatch decision is framework-level
             // observability; the subject graph stays in its
             // present projection regardless of dispatch
-            // outcome (the teardown + re-admit emits its own
-            // separate PluginLiveReload* trio).
+            // outcome.
             Happening::PluginReloadDispatched { .. } => false,
             // Plugin degraded-state transitions are framework
             // observability; they don't change any subject's

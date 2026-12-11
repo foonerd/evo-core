@@ -254,6 +254,13 @@ pub enum UpdateError {
     /// auth) the source enforces independently.
     #[error("update apply not authorised: {0}")]
     NotAuthorised(String),
+    /// The source does not upgrade this component in place:
+    /// it is installed and admitted, and the source has no
+    /// path that replaces it while keeping what it holds.
+    /// Nothing was fetched or changed. Retrying the same
+    /// update is refused the same way.
+    #[error("upgrade not supported: {0}")]
+    UpgradeNotSupported(String),
     /// Internal source error — the source itself is broken,
     /// not the upstream. Distinct from `SourceUnreachable`
     /// (which is recoverable by retry / connectivity fix).

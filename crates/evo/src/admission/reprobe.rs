@@ -42,9 +42,9 @@
 //! a parallel task, which couples the task lifecycle to the
 //! plugin's mutex semantics. The current contract is: the
 //! snapshot captured at admission is authoritative; plan
-//! changes across an admission's lifetime are not supported and
-//! would land via live-reload (which spawns a fresh task with
-//! fresh plans).
+//! changes across an admission's lifetime are not supported; a
+//! fresh admission (a reload-cleanable reload, a restart) runs
+//! the fresh plans.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -169,11 +169,9 @@ pub fn install_ppag_with_watch(
 /// Initial-only PPAG installation: runs the plugin's declared
 /// probes once and stamps `ctx.capabilities` with the result.
 /// Does NOT spawn the re-probe task and does NOT populate
-/// `ctx.capabilities_watch` — used on paths (live-reload) that
-/// rely on the entry's existing re-probe task continuing to
-/// own the watch instead of swapping in a new one. The
-/// in-process new instance still reads the same watch receiver
-/// the entry's task is publishing to.
+/// `ctx.capabilities_watch`. Meant for an in-place reload that
+/// keeps the entry's re-probe task owning the watch; the steward
+/// performs no in-place reload, and nothing calls this.
 ///
 /// No-op when the plugin declares no probes.
 pub fn install_ppag_initial_only(

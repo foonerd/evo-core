@@ -13,7 +13,7 @@ repository.workspace = true
 
 [dependencies]
 evo-plugin-sdk = { path = "../evo-plugin-sdk" }
-ed25519-dalek = { version = "2.1", features = ["std", "pkcs8", "pem", "alloc"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem", "alloc"] }
 sha2 = "0.10"
 blake3 = "1"
 hex = { version = "0.4", default-features = false, features = ["std"] }
@@ -28,7 +28,7 @@ tracing = "0.1"
 [dev-dependencies]
 tempfile = "3"
 sha2 = "0.10"
-pkcs8 = { version = "0.10", features = ["pem"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [lints]

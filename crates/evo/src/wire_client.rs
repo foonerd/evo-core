@@ -1733,11 +1733,8 @@ impl WireClient {
     }
 
     /// Send the `load` verb with an optional carry-over state blob.
-    /// Used by the OOP live-reload path: the steward forwards the
-    /// blob the previous instance returned from
-    /// [`Self::prepare_for_live_reload`] to the freshly-spawned
-    /// successor instance, which dispatches to the plugin's
-    /// `load_with_state` for schema-aware migration.
+    /// [`Self::load`] calls it with `None`; the steward performs no
+    /// live reload, so no load it sends carries a blob.
     pub async fn load_with_state(
         &self,
         config: serde_json::Value,
@@ -1778,7 +1775,8 @@ impl WireClient {
 
     /// Send the `prepare_for_live_reload` verb. Returns the
     /// optional state blob the plugin emitted (None when the
-    /// plugin had no transient state to preserve).
+    /// plugin had no transient state to preserve). The steward
+    /// performs no live reload and does not call this.
     pub async fn prepare_for_live_reload(
         &self,
     ) -> Result<Option<evo_plugin_sdk::wire::LiveReloadState>, WireClientError>
@@ -5084,8 +5082,11 @@ impl StdError for RemoteErrorSource {}
 /// subclass into the Permanent message string is not a substitute —
 /// `ApiError` and operator UIs key on the structured variant.
 ///
-/// Frames without a subclass keep the prior Permanent / fatal mapping;
-/// non-subclass `details` remain appended to the message for logs.
+/// A frame without a subclass restores the variant its class names:
+/// a connection-fatal class `Fatal`, `Transient` `Transient`,
+/// `PermissionDenied` `Unauthorized`, and any other class
+/// `Permanent`. Non-subclass `details` remain appended to the message
+/// for logs.
 fn wire_error_to_plugin_error(
     err: WireClientError,
     context: &'static str,
@@ -5139,7 +5140,13 @@ fn wire_error_to_plugin_error(
             if class.is_connection_fatal() {
                 PluginError::fatal(context, RemoteErrorSource(composed))
             } else {
-                PluginError::Permanent(composed)
+                match class {
+                    ErrorClass::Transient => PluginError::Transient(composed),
+                    ErrorClass::PermissionDenied => {
+                        PluginError::Unauthorized(composed)
+                    }
+                    _ => PluginError::Permanent(composed),
+                }
             }
         }
         WireClientError::Disconnected => PluginError::fatal(
@@ -6332,6 +6339,8 @@ mod tests {
             RelationAssertion,
         )>,
         fail_load: bool,
+        /// If Some, `load` fails with the error this makes.
+        load_error: Option<fn() -> PluginError>,
         fatal_handle_request: bool,
         /// If Some, call `ctx.subject_querier.describe_alias` with
         /// this id during load and stash the outcome.
@@ -6377,6 +6386,9 @@ mod tests {
             ctx: &'a LoadContext,
         ) -> impl Future<Output = Result<(), PluginError>> + Send + 'a {
             async move {
+                if let Some(make) = self.load_error {
+                    return Err(make());
+                }
                 if self.fail_load {
                     return Err(PluginError::Permanent(
                         "refused to load".into(),
@@ -6548,6 +6560,71 @@ mod tests {
 
         drop(respondent);
         let _ = host.await;
+    }
+
+    /// A plugin's `Permanent` crosses the wire and reads as it does in
+    /// process: one `permanent error:` before the plugin's message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_permanent_error_crosses_the_wire_with_one_prefix() {
+        use crate::admission::ErasedRespondent;
+
+        let plugin = TestPlugin {
+            name: "org.test.x".into(),
+            fail_load: true,
+            ..Default::default()
+        };
+        let (mut respondent, host) = connect_test_pair(plugin).await;
+        let ctx = test_load_context(
+            "org.test.x",
+            Arc::new(SubjectRegistry::new()),
+            Arc::new(RelationGraph::new()),
+        );
+
+        let err = respondent.load(&ctx).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            PluginError::Permanent("refused to load".into()).to_string()
+        );
+        assert_eq!(err.to_string(), "permanent error: refused to load");
+
+        drop(respondent);
+        let _ = host.await;
+    }
+
+    /// A plugin's Transient and Unauthorized cross the wire as
+    /// themselves: each reaches the steward with its own class and
+    /// reads as it does in process, not under `permanent error:`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_and_unauthorized_cross_the_wire_as_themselves() {
+        use crate::admission::ErasedRespondent;
+
+        fn transient() -> PluginError {
+            PluginError::Transient("the share is busy".into())
+        }
+        fn unauthorized() -> PluginError {
+            PluginError::Unauthorized("sign in first".into())
+        }
+        for make in [transient as fn() -> PluginError, unauthorized] {
+            let plugin = TestPlugin {
+                name: "org.test.x".into(),
+                load_error: Some(make),
+                ..Default::default()
+            };
+            let (mut respondent, host) = connect_test_pair(plugin).await;
+            let ctx = test_load_context(
+                "org.test.x",
+                Arc::new(SubjectRegistry::new()),
+                Arc::new(RelationGraph::new()),
+            );
+
+            let err = respondent.load(&ctx).await.unwrap_err();
+            let expected = make();
+            assert_eq!(err.to_string(), expected.to_string());
+            assert_eq!(err.class(), expected.class());
+
+            drop(respondent);
+            let _ = host.await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9259,6 +9336,38 @@ name = "track"
             "ctx",
         );
         assert!(pe.is_fatal());
+    }
+
+    /// A frame without a subclass rebuilds the variant its class
+    /// names: Transient as Transient, PermissionDenied as
+    /// Unauthorized, each with the bare message.
+    #[test]
+    fn wire_error_to_plugin_error_rebuilds_transient_and_unauthorized() {
+        let pe = wire_error_to_plugin_error(
+            WireClientError::PluginReturnedError {
+                message: "the share is busy".into(),
+                class: ErrorClass::Transient,
+                details: None,
+            },
+            "ctx",
+        );
+        assert!(
+            matches!(&pe, PluginError::Transient(m) if m == "the share is busy"),
+            "{pe:?}"
+        );
+
+        let pe = wire_error_to_plugin_error(
+            WireClientError::PluginReturnedError {
+                message: "sign in first".into(),
+                class: ErrorClass::PermissionDenied,
+                details: None,
+            },
+            "ctx",
+        );
+        assert!(
+            matches!(&pe, PluginError::Unauthorized(m) if m == "sign in first"),
+            "{pe:?}"
+        );
     }
 
     /// When the wire `Error` frame carries `details.subclass`, the

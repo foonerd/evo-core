@@ -201,6 +201,7 @@ pub mod plugin_lifecycle;
 pub mod plugin_profile;
 pub mod plugin_registry;
 pub mod plugin_stage;
+pub mod plugin_supervisor;
 pub mod plugin_trust;
 pub mod polite_probe;
 pub mod presence;
@@ -2231,10 +2232,12 @@ fn load_or_generate_domain_signing_key(
                 )
             })?;
         }
-        // Use the ed25519-dalek-compatible rand_core RNG.
-        use rand::rngs::OsRng;
-        let mut rng = OsRng;
-        let key = SigningKey::generate(&mut rng);
+        // A fresh key from the OS RNG: 32 random bytes are the
+        // secret key.
+        use rand::RngCore;
+        let mut secret = ed25519_dalek::SecretKey::default();
+        rand::rngs::OsRng.fill_bytes(&mut secret);
+        let key = SigningKey::from_bytes(&secret);
         std::fs::write(path, key.to_bytes()).map_err(|e| {
             anyhow::anyhow!("write domain signing key {}: {e}", path.display())
         })?;
@@ -2503,6 +2506,12 @@ fn enumerate_local_endpoints(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The directory bundles are staged to for the stage watcher:
+/// `[plugins.stage] dir`, the directory the watcher polls.
+fn plugin_stage_dir(config: &config::StewardConfig) -> PathBuf {
+    config.plugins.stage.dir.clone()
 }
 
 /// Composes the full boot chain (persistence open / catalogue
@@ -4137,6 +4146,19 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
     // mutations and the final drain.
     let engine = Arc::new(Mutex::new(engine));
 
+    // Start the plugin supervisor: reaps an out-of-process plugin
+    // whose process exits without the steward asking it to, and
+    // restarts it as its manifest's `restart_on_crash` and
+    // `restart_budget` allow. Stopped as shutdown begins, before
+    // the drain, so plugins killed alongside the steward stay down.
+    let supervisor = Arc::new(
+        plugin_supervisor::PluginSupervisor::new(
+            Arc::clone(&engine),
+            plugin_supervisor::PluginSupervisorConfig::default(),
+        )
+        .start(),
+    );
+
     // Start the plugin-stage watcher. Polls the configured
     // stage directory for dropped bundles, extracts them, and
     // feeds them through the same admission gate as boot-time
@@ -4146,7 +4168,7 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
     // false` in evo.toml.
     if config.plugins.stage.enabled {
         let stage_config = plugin_stage::PluginStageConfig {
-            stage_dir: config.plugins.stage.dir.clone(),
+            stage_dir: plugin_stage_dir(&config),
             plugin_data_root: config.plugins.plugin_data_root.clone(),
             runtime_dir: config.plugins.runtime_dir.clone(),
             poll_interval: std::time::Duration::from_secs(
@@ -4197,17 +4219,16 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
     // source now that both the update registry and the
     // plugin-registry runtime are constructed. The source
     // consumes the registry runtime's cached manifests for
-    // inventory and stages bundles to the same
-    // `<plugin_data_root>/stage` directory the four-path
-    // admission watcher already consumes from. Vendors that
-    // want a different plugin-registry source unregister
-    // this one and register their own.
-    let plugin_stage_dir = config.plugins.plugin_data_root.join("stage");
+    // inventory and stages bundles to the directory the stage
+    // watcher polls. Vendors that want a different
+    // plugin-registry source unregister this one and register
+    // their own.
+    let registry_stage_dir = plugin_stage_dir(&config);
     let plugin_registry_source = Arc::new(
         crate::update_sources::plugin_registry::PluginRegistrySource::new(
             Arc::clone(&plugin_registry),
             Arc::clone(&router),
-            plugin_stage_dir.clone(),
+            registry_stage_dir.clone(),
         ),
     );
     if let Err(e) = update_registry.register(plugin_registry_source).await {
@@ -4217,7 +4238,7 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         );
     } else {
         tracing::info!(
-            stage_dir = %plugin_stage_dir.display(),
+            stage_dir = %registry_stage_dir.display(),
             "plugin-registry update source: registered"
         );
     }
@@ -4789,7 +4810,8 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         .with_wizard_runtime(Arc::clone(&wizard_runtime))
         .with_restart_coordinator(Arc::clone(&restart_coordinator))
         .with_household_protection(Arc::clone(&household_protection))
-        .with_bundled_roots(config.plugins.bundled_roots.clone());
+        .with_bundled_roots(config.plugins.bundled_roots.clone())
+        .with_plugin_stage_dir(plugin_stage_dir(&config));
     let server = server
         // Activate the Fast Path accept loop alongside the slow-path
         // server. Without this the framework refuses every fast-path
@@ -5062,8 +5084,10 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         graphql_handles.as_ref().map(|h| Arc::clone(&h.shutdown));
     let http3_shutdown_for_signal =
         http3_handles.as_ref().map(|h| Arc::clone(&h.shutdown));
+    let supervisor_for_signal = Arc::clone(&supervisor);
     let signal_forwarder = async move {
         let _ = shutdown_fut.as_mut().await;
+        supervisor_for_signal.stop();
         let _ = tx.send(());
         if let Some(notify) = https_shutdown_for_signal {
             notify.notify_waiters();
@@ -5341,6 +5365,39 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What stages a bundle stages it where the watcher polls:
+    /// `[plugins.stage] dir`, wherever the plugin data root is.
+    #[test]
+    fn bundles_are_staged_to_the_configured_stage_directory() {
+        let config = config::StewardConfig::from_toml(
+            "[plugins]\n\
+             plugin_data_root = \"/srv/evo/plugins\"\n\
+             [plugins.stage]\n\
+             dir = \"/srv/evo/drop\"\n",
+        )
+        .unwrap();
+        assert_eq!(plugin_stage_dir(&config), PathBuf::from("/srv/evo/drop"));
+    }
+
+    /// A first boot writes a fresh 32-byte domain key, a later boot
+    /// reads the same key back, and two devices get different keys.
+    #[test]
+    fn the_domain_key_is_fresh_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one").join("signing_key.bin");
+        let two = dir.path().join("two").join("signing_key.bin");
+        let a = load_or_generate_domain_signing_key(&one).unwrap();
+        let b = load_or_generate_domain_signing_key(&two).unwrap();
+        assert_ne!(a.to_bytes(), b.to_bytes());
+        assert_ne!(
+            a.to_bytes(),
+            ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]).to_bytes()
+        );
+        assert_eq!(std::fs::read(&one).unwrap(), a.to_bytes());
+        let again = load_or_generate_domain_signing_key(&one).unwrap();
+        assert_eq!(again.to_bytes(), a.to_bytes());
+    }
 
     #[test]
     fn https_is_optional_unless_a_distribution_requires_it() {

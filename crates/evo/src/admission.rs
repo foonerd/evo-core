@@ -368,12 +368,14 @@ pub struct AdmissionEngine {
     /// without this handle are no-ops on the ledger plane and
     /// log only via tracing.
     ledger: Option<Arc<crate::ledger::LedgerPrimitive>>,
-    /// Plugin runtime directory used by `reload_plugin` to mint
-    /// successor sockets during OOP Live reloads. Populated via
-    /// [`Self::with_plugin_runtime_dir`]; engines built without
-    /// it refuse `reload_plugin` with a structured error so the
-    /// configuration omission surfaces loudly rather than
-    /// silently disabling the verb.
+    /// Plugin runtime directory, under which a plugin admitted
+    /// again gets its socket: by `reload_plugin` for a
+    /// reload-cleanable plugin and by `restart_exited_plugin` for
+    /// one whose process died. Populated via
+    /// [`Self::with_plugin_runtime_dir`]; engines built without it
+    /// refuse both with a structured error so the configuration
+    /// omission surfaces loudly rather than silently disabling
+    /// them.
     plugin_runtime_dir: Option<PathBuf>,
     /// URI-scheme registry handle. Populated via
     /// [`Self::with_uri_schemes`]; consulted at admission time
@@ -706,10 +708,11 @@ impl AdmissionEngine {
     }
 
     /// Builder-style setter for the plugin runtime directory.
-    /// Required by [`Self::reload_plugin`] for OOP Live reloads
-    /// (each successor process mints a fresh socket under this
-    /// directory). Engines built without it refuse the verb with
-    /// a structured error.
+    /// Required by [`Self::reload_plugin`] for a reload-cleanable
+    /// reload and by [`Self::restart_exited_plugin`], which admit
+    /// the plugin again with a fresh socket under this directory.
+    /// Engines built without it refuse both with a structured
+    /// error.
     pub fn with_plugin_runtime_dir(mut self, dir: PathBuf) -> Self {
         self.plugin_runtime_dir = Some(dir);
         self
@@ -4619,11 +4622,8 @@ impl AdmissionEngine {
     /// Every dispatch decision emits a
     /// `Happening::PluginReloadDispatched` carrying mode +
     /// outcome + origin (file_watcher / operator_gesture) so
-    /// operators can observe the decision live. The
-    /// reload-cleanable path additionally emits the existing
-    /// `PluginLiveReloadStarted` / `PluginLiveReloadCompleted`
-    /// / `PluginLiveReloadFailed` trio for the teardown +
-    /// re-admit cycle.
+    /// operators can observe the decision live. No live-reload
+    /// happening follows, and no reload carries state.
     ///
     /// The legacy `lifecycle.hot_reload` field is parsed for
     /// backward compatibility but is no longer consulted by
@@ -4743,7 +4743,6 @@ impl AdmissionEngine {
                     )));
                 }
                 let plugin_dir = plugin_dir.expect("checked above");
-                let shelf = entry.shelf.clone();
 
                 self.emit_reload_dispatched(
                     plugin_name,
@@ -4756,12 +4755,15 @@ impl AdmissionEngine {
                 // is free for the re-admit. Concurrent dispatches
                 // see a structured "no plugin on shelf" until the
                 // re-admit completes.
-                let removed = self.router.remove(&shelf).ok_or_else(|| {
-                    StewardError::Dispatch(format!(
-                        "{plugin_name}: router lost the entry between \
+                let removed = self
+                    .router
+                    .remove_by_name(plugin_name)
+                    .ok_or_else(|| {
+                        StewardError::Dispatch(format!(
+                            "{plugin_name}: router lost the entry between \
                              lookup and remove"
-                    ))
-                })?;
+                        ))
+                    })?;
                 // Drop the shared lookup reference so the only
                 // remaining strong owner of the Arc is `removed`.
                 drop(entry);
@@ -5385,13 +5387,12 @@ impl AdmissionEngine {
                          lookup and disable"
                     ))
                 })?;
-            let shelf = entry.shelf.clone();
             drop(entry);
             self.plugin_origins
                 .lock()
                 .expect("plugin_origins mutex poisoned")
                 .remove(plugin_name);
-            if let Some(removed) = self.router.remove(&shelf) {
+            if let Some(removed) = self.router.remove_by_name(plugin_name) {
                 self.unregister_uri_schemes_for_entry(&removed).await;
                 if let Err(e) = unload_one_plugin(removed).await {
                     tracing::warn!(
@@ -5644,6 +5645,93 @@ impl AdmissionEngine {
     /// vector of (plugin name, report) pairs.
     pub async fn health_check_all(&self) -> Vec<(String, HealthReport)> {
         self.router.health_check_all().await
+    }
+
+    /// Retire a plugin whose process exited without the steward
+    /// asking it to.
+    ///
+    /// `entry` is the router entry whose child was seen to exit.
+    /// When it is still the admitted entry, it leaves the routing
+    /// table, its URI schemes are released, its handle is unloaded
+    /// (a no-op against the closed wire) and its child is reaped,
+    /// and the subject addressings it claimed are retracted on its
+    /// behalf, as the shutdown drain does for every plugin. Returns
+    /// what the plugin's manifest says about restarting it.
+    ///
+    /// Returns `None`, touching nothing, when `entry` is no longer
+    /// admitted: the steward removed it first (disable, uninstall,
+    /// reload, shutdown), and the exit is that removal's own.
+    pub async fn retire_exited_plugin(
+        &self,
+        entry: &Arc<PluginEntry>,
+    ) -> Option<RetiredPlugin> {
+        if !self.router.remove_entry(entry) {
+            return None;
+        }
+        let name = entry.name.clone();
+        let origin = self
+            .plugin_origins
+            .lock()
+            .expect("plugin_origins mutex poisoned")
+            .remove(&name);
+        self.unregister_uri_schemes_for_entry(entry).await;
+        // The wire is closed, so unload reports it as already
+        // gone; unload_one_plugin logs that at debug and reaps
+        // the child if it is still on the entry.
+        let _ = unload_one_plugin(Arc::clone(entry)).await;
+        drain_plugin_subject_claims(&self.state, std::slice::from_ref(&name))
+            .await;
+        let (restart_on_crash, restart_budget) = entry
+            .current_manifest()
+            .and_then(|m| {
+                m.lifecycle
+                    .as_ref()
+                    .map(|l| (l.restart_on_crash, l.restart_budget))
+            })
+            .unwrap_or((false, 0));
+        Some(RetiredPlugin {
+            name,
+            origin,
+            restart_on_crash,
+            restart_budget,
+        })
+    }
+
+    /// Admit again, from its bundle directory, a plugin that
+    /// [`Self::retire_exited_plugin`] retired.
+    ///
+    /// Does nothing when the plugin is admitted again already (a
+    /// fresh install of it from the stage landed first) or when
+    /// the operator has disabled it since. Otherwise runs the
+    /// same admission as boot discovery, with the engine's plugin
+    /// runtime directory.
+    pub async fn restart_exited_plugin(
+        &mut self,
+        name: &str,
+        plugin_dir: &Path,
+    ) -> Result<RestartOutcome, StewardError> {
+        if self.router.contains_plugin(name) {
+            return Ok(RestartOutcome::AlreadyAdmitted);
+        }
+        let disabled = self
+            .state
+            .persistence
+            .load_all_installed_plugins()
+            .await?
+            .into_iter()
+            .any(|row| row.plugin_name == name && !row.enabled);
+        if disabled {
+            return Ok(RestartOutcome::Disabled);
+        }
+        let runtime_dir = self.plugin_runtime_dir.clone().ok_or_else(|| {
+            StewardError::Dispatch(format!(
+                "{name}: cannot restart; the engine has no plugin runtime \
+                 directory (set via AdmissionEngine::with_plugin_runtime_dir)"
+            ))
+        })?;
+        self.admit_out_of_process_from_directory(plugin_dir, &runtime_dir)
+            .await?;
+        Ok(RestartOutcome::Restarted)
     }
 
     /// Gracefully unload every admitted plugin under default shutdown
@@ -6089,6 +6177,32 @@ pub struct PluginLifecycleOutcome {
     /// no-op flips populates this with `false` without breaking
     /// the wire shape.
     pub change_applied: bool,
+}
+
+/// A plugin [`AdmissionEngine::retire_exited_plugin`] took out of
+/// the routing table after its process exited on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredPlugin {
+    /// Canonical plugin name.
+    pub name: String,
+    /// Bundle directory the plugin was admitted from; `None` for a
+    /// plugin admitted without one, which cannot be restarted.
+    pub origin: Option<PathBuf>,
+    /// The manifest's `lifecycle.restart_on_crash`.
+    pub restart_on_crash: bool,
+    /// The manifest's `lifecycle.restart_budget`.
+    pub restart_budget: u32,
+}
+
+/// What [`AdmissionEngine::restart_exited_plugin`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartOutcome {
+    /// The plugin was admitted again from its bundle directory.
+    Restarted,
+    /// The plugin was already admitted again; nothing was done.
+    AlreadyAdmitted,
+    /// The operator disabled the plugin; it was not admitted.
+    Disabled,
 }
 
 /// Outcome of a successful (or dry-run) call to

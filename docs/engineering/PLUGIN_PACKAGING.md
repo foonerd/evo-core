@@ -64,7 +64,7 @@ max_memory_mb = 64
 max_cpu_percent = 5
 
 [lifecycle]
-hot_reload = "restart"                # none | restart | live
+mode = "frozen"                       # frozen | reactive-only | reload-cleanable
 autostart = true
 restart_on_crash = true
 restart_budget = 5                    # Max restarts per hour before giving up.
@@ -387,13 +387,14 @@ Core's position on the distribution-owned fields: they are **contract text** a p
 
 **Enforced** (acted on by the steward at runtime):
 
-- `lifecycle.hot_reload` — `Restart` / `Live` / `None`. The steward's `reload_plugin` admin verb consults the field and dispatches to the matching path. `Live` for OOP performs `prepare_for_live_reload` on the running instance, spawns a successor, and calls `load_with_state` on the successor with the carried `StateBlob`. `Live` for in-process passes the `StateBlob` directly between calls on the same Plugin trait object.
-- `lifecycle.live_blob_max` — Optional `u64` (bytes). Per-plugin override of the framework's default soft cap (16 MiB) on `prepare_for_live_reload` state blobs. When set, the framework uses the declared value clamped to the hard ceiling (`MAX_LIVE_RELOAD_BLOB_BYTES = 64 MiB`). Blobs above the effective cap are refused with a structured admission error naming which cap was hit (`per-manifest live_blob_max` vs. `default 16 MiB cap`); the previous instance keeps serving.
+- `lifecycle.mode` — `frozen` (the default), `reactive-only` or `reload-cleanable`. A reload, whether from the `reload_plugin` admin verb or from an edit the plugin-config watcher sees, dispatches on it. `frozen` refuses the reload: restarting the steward is the only way to apply a change. `reactive-only` acknowledges it without teardown; the plugin reconfigures itself from framework substrates. `reload-cleanable` takes the plugin out of routing, unloads it, and admits it again from the bundle directory it was admitted from; a plugin admitted without a bundle directory is refused.
+- `lifecycle.restart_on_crash` — Applies to a plugin the steward spawns from its bundle directory. When the plugin's process exits without the steward stopping it (a crash, a `kill`, an exit of its own), the steward reaps the process, takes the plugin out of routing, and retracts the subject addressings it claimed. With `true`, the steward admits the plugin again from the same directory one second later, within `restart_budget`; with `false`, the plugin stays out. A plugin the operator has disabled is not restarted.
+- `lifecycle.restart_budget` — The number of restarts allowed within any rolling hour. A restart whose admission fails counts against the budget and is tried again one second later while the budget lasts. Once the budget is spent the plugin stays out until it is installed again or the steward restarts. `0` allows no restart.
 
 **Reserved** (parsed and preserved in the manifest, but not acted on by the steward today; the field is published for forward-compatibility against the roadmap feature that will consult it):
 
-- `lifecycle.restart_on_crash` — Parsed for forward-compat; the out-of-process supervisor today reaps a crashed child and deregisters without restarting. Promoted with `restart_budget` when the per-plugin restart supervisor lands.
-- `lifecycle.restart_budget` — Bounded with `restart_on_crash`; both fields graduate together.
+- `lifecycle.live_blob_max` — Optional `u64` (bytes), a cap on a live-reload state blob. Parsed and not read: no reload carries state, so there is no blob to cap.
+- `lifecycle.hot_reload` — Legacy, superseded by `lifecycle.mode`. It is still parsed, so a manifest that declares it admits, but the steward does not read it: a manifest that declares only `hot_reload` gets the default mode, `frozen`. Removed in the next major release.
 - `capabilities.factory.max_instances` — v0 admission refuses `kind.instance = "factory"` at the pre-admission validation pass, so no factory reaches this field. Promoted when factory admission lands.
 - `capabilities.factory.instance_ttl_seconds` — Same disposition as `max_instances`.
 
@@ -748,7 +749,7 @@ The steward's own plugin administration is expressed as a rack in the infrastruc
 
 Administration is performed by consumers projecting the `plugins` rack and issuing instructions to the operator shelf. This is the full admin surface. No parallel admin API exists.
 
-The read-only inventory surface is `op = "list_plugins"` (`CLIENT_API.md` §4.11), which returns one entry per admitted plugin (name, fully-qualified shelf, interaction kind) in router admission order. The writable verbs of the operator shelf — `enable_plugin`, `disable_plugin`, `uninstall_plugin`, `purge_plugin_state`, `reload_catalogue`, `reload_manifest` — are reachable on the wire under the `plugins_admin` capability. The admission engine's `reload_plugin` entry point honours the manifest's `lifecycle.hot_reload` policy (None / Restart / Live).
+The read-only inventory surface is `op = "list_plugins"` (`CLIENT_API.md` §4.11), which returns one entry per admitted plugin (name, fully-qualified shelf, interaction kind) in router admission order. The writable verbs of the operator shelf — `enable_plugin`, `disable_plugin`, `uninstall_plugin`, `purge_plugin_state`, `reload_catalogue`, `reload_manifest` — are reachable on the wire under the `plugins_admin` capability. The admission engine's `reload_plugin` entry point dispatches on the manifest's `lifecycle.mode` (`frozen` / `reactive-only` / `reload-cleanable`).
 
 ## 7. Installation Lifecycle
 

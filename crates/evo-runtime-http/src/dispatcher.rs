@@ -259,6 +259,26 @@ impl DispatchError {
             .and_then(Value::as_str)
             .or_else(|| error.get("subclass").and_then(Value::as_str))
     }
+
+    /// Operator-readable message inside a [`DispatchError::Refused`]
+    /// body, when the framework attached one: the envelope's
+    /// `error.message`. For a plugin's own refusal it is the
+    /// plugin's message.
+    ///
+    /// The HTTP surface hands the whole body to the client. The WS
+    /// response frame carries one message string, so without this
+    /// a refusal arrives there as `refused: {status}` and the reason
+    /// is lost. An absent or empty message is `None`; nothing is
+    /// invented.
+    pub fn refusal_message(&self) -> Option<&str> {
+        let DispatchError::Refused { body, .. } = self else {
+            return None;
+        };
+        body.get("error")?
+            .get("message")?
+            .as_str()
+            .filter(|m| !m.is_empty())
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +310,36 @@ mod tests {
             "error": { "class": "permission_denied", "subclass": "pair_expired" }
         }));
         assert_eq!(e.refusal_subclass(), Some("pair_expired"));
+    }
+
+    #[test]
+    fn refusal_message_reads_the_envelope_message() {
+        let e = refused(serde_json::json!({
+            "error": {
+                "class": "contract_violation",
+                "message": "backup schema 9 is newer than this device reads"
+            }
+        }));
+        assert_eq!(
+            e.refusal_message(),
+            Some("backup schema 9 is newer than this device reads")
+        );
+    }
+
+    #[test]
+    fn refusal_message_is_none_when_absent_or_empty() {
+        let absent = refused(serde_json::json!({
+            "error": { "class": "internal" }
+        }));
+        assert_eq!(absent.refusal_message(), None);
+        let empty = refused(serde_json::json!({
+            "error": { "class": "internal", "message": "" }
+        }));
+        assert_eq!(empty.refusal_message(), None);
+        assert_eq!(
+            DispatchError::Forbidden("no".into()).refusal_message(),
+            None
+        );
     }
 
     #[test]

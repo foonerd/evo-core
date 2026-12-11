@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Just a Nerd
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Out-of-process wire wrapper for the synthetic live-reload plugin.
+//! Out-of-process wire wrapper for the synthetic reload plugin.
 //!
 //! ## Usage
 //!

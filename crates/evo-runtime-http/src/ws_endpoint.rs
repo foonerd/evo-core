@@ -705,14 +705,14 @@ async fn handle_subscribe(
                     format!("not_implemented: {m}")
                 }
                 DispatchError::Internal(m) => format!("internal: {m}"),
-                // WS surface does not carry HTTP status; report
-                // the refusal with its status code via
-                // `err.to_string()` (which formats
-                // `refused: {status}`). A SubscriptionEnded frame
-                // carries only a reason string, so the subclass
-                // has nowhere to go here: a narrower surface, not
-                // a second copy of the defect.
-                DispatchError::Refused { .. } => format!("refused: {err}"),
+                // WS surface does not carry HTTP status; the reason
+                // reads as a refused request's frame message does:
+                // `refused: {status}`, then the reason the framework
+                // gave. A SubscriptionEnded frame carries only a
+                // reason string, so the subclass has nowhere to go
+                // here: a narrower surface, not a second copy of
+                // the defect.
+                DispatchError::Refused { .. } => dispatch_error_text(&err),
             };
             let _ = out_tx
                 .send(OutgoingFrame::SubscriptionEnded {
@@ -950,15 +950,16 @@ async fn handle_request(
                 // request/response surface. The WS frame doesn't
                 // carry an HTTP status field, so the class is
                 // labelled `refused` and the status rides in the
-                // message. The subclass rides in its own field
-                // below; it used to be claimed as part of the
-                // message and was never actually there.
+                // message, followed by the reason the framework
+                // (or the refusing plugin) gave. The subclass
+                // rides in its own field below.
                 DispatchError::Refused { .. } => "refused",
             };
+            let message = dispatch_error_text(&err);
             (
                 ResponseOutcome::Err {
                     code: code.to_string(),
-                    message: err.to_string(),
+                    message,
                     subclass: err.refusal_subclass().map(str::to_owned),
                 },
                 Outcome::Declined,
@@ -1004,6 +1005,17 @@ async fn handle_request(
                 .with_principal_token_id(principal.token_id.clone())
                 .with_attrs(Attributes::new().with("transport", "websocket")),
         );
+    }
+}
+
+/// The text a WS frame carries for a failed dispatch: the error's
+/// display (`refused: {status}` for a refusal), then the reason the
+/// framework or a plugin gave when the error is a refusal that
+/// carries one.
+fn dispatch_error_text(err: &DispatchError) -> String {
+    match err.refusal_message() {
+        Some(reason) => format!("{err}: {reason}"),
+        None => err.to_string(),
     }
 }
 

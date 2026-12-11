@@ -25,7 +25,7 @@ SCHEMAS.md is authoritative for schema **definitions**: field names, types, vali
 
 In-source Rust types (in `crates/evo` and `crates/evo-plugin-sdk`) are the implementation. A divergence between a Rust type and SCHEMAS.md is a bug in SCHEMAS.md if the type is stable, or in the type if the schema has been intentionally revised. Either way, the two are kept in sync.
 
-**Per-shelf shape schemas.** Brand-neutral framework-tier shelf schemas (under the `org.evoframework.*` namespace) live in the sibling repository [`foonerd/evo-catalogue-schemas`](https://github.com/foonerd/evo-catalogue-schemas), separate from evo-core. Distributions and plugin authors pin a specific tag of the sibling repo; distribution packages bundle the schemas at `/usr/share/evo-catalogue-schemas/` so plugin authors can validate locally. The in-tree skeleton at `dist/catalogue/schemas/` retains a single worked example (`example/echo.v1.toml`) as on-disk-shape reference. Validation is via `evo-plugin-tool catalogue validate-shelf-schema`, which walks a schemas tree and validates every per-shelf TOML file against the shape rules; resolution cascade is `--schemas-path` flag, `$EVO_SCHEMAS_DIR`, then `/usr/share/evo-catalogue-schemas/`.
+**Per-shelf shape schemas.** Brand-neutral framework-tier shelf schemas (under the `org.evoframework.*` namespace) live in the sibling repository [`foonerd/evo-catalogue-schemas`](https://github.com/foonerd/evo-catalogue-schemas), separate from evo-core. Distributions and plugin authors pin a release tag of the sibling repo; distribution packages bundle the schemas at `/usr/share/evo-catalogue-schemas/` so plugin authors can validate locally. The in-tree skeleton at `dist/catalogue/schemas/` retains a single worked example (`example/echo.v1.toml`) as on-disk-shape reference. Validation is via `evo-plugin-tool catalogue validate-shelf-schema`, which walks a schemas tree and validates every per-shelf TOML file against the shape rules; resolution cascade is `--schemas-path` flag, `$EVO_SCHEMAS_DIR`, then `/usr/share/evo-catalogue-schemas/`.
 
 ## 3. File-Based Schemas (Write-Side)
 
@@ -72,7 +72,8 @@ max_memory_mb = <u32>            # required
 max_cpu_percent = <u32>          # required
 
 [lifecycle]
-hot_reload = "<none|restart|live>"      # required
+mode = "<frozen|reactive-only|reload-cleanable>"  # optional; default frozen
+hot_reload = "<none|restart|live>"      # optional; legacy, not read
 autostart = <bool>                       # optional; default true
 restart_on_crash = <bool>                # optional; default true
 restart_budget = <u32>                   # optional; default 5
@@ -151,10 +152,11 @@ instance_ttl_seconds = <u32>             # required for factories; 0 = no TTL
 
 | Field | Type | Required | Default | Constraint |
 |-------|------|----------|---------|------------|
-| `hot_reload` | enum | yes | - | `none`, `restart`, or `live`. |
+| `mode` | enum | no | `frozen` | `frozen`, `reactive-only`, or `reload-cleanable`. What a reload does: `frozen` refuses it, `reactive-only` acknowledges it without teardown, `reload-cleanable` unloads the plugin and admits it again from its bundle directory. No reload carries state. |
+| `hot_reload` | enum | no | `none` | Legacy: `none`, `restart`, or `live`. Parsed and not read. |
 | `autostart` | bool | no | `true` | Start plugin at steward startup. |
-| `restart_on_crash` | bool | no | `true` | Restart plugin on unexpected exit. |
-| `restart_budget` | u32 | no | `5` | Max restarts in a rolling 1-hour window before deregistration. |
+| `restart_on_crash` | bool | no | `true` | Restart the plugin when its process exits without the steward stopping it. Applies to plugins the steward spawns from a bundle directory. |
+| `restart_budget` | u32 | no | `5` | Max restarts in a rolling 1-hour window; once spent, the plugin stays out. |
 
 **[capabilities.respondent]** (required iff `kind.interaction == "respondent"`)
 

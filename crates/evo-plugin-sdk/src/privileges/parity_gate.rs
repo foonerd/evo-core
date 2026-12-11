@@ -408,6 +408,151 @@ mod tests {
         assert_eq!(err.missing.len(), 2);
     }
 
+    fn record_with_binary(entry: &str) -> PrivilegesV1 {
+        PrivilegesV1::from_yaml(&format!(
+            "schema_version: \"1.0\"\n\
+             plugin: org.evoframework.example\n\
+             owner: example\n\
+             isolation: oop\n\
+             has_os_dependencies: true\n\
+             capability_intent: []\n\
+             required_binaries:\n{entry}\
+             required_kernel_modules: []\n\
+             required_system_services: []\n\
+             verification:\n  commands: [\"true\"]\n  expected: [\"ok\"]\n\
+             host_provisioning: {{}}\n"
+        ))
+        .unwrap()
+    }
+
+    /// A record cannot buy a softer gate with its own words: a
+    /// missing binary whose `failure_mode` promises a warning and a
+    /// degraded plugin is refused like any other.
+    #[test]
+    fn a_failure_mode_promising_a_warning_does_not_soften_the_gate() {
+        let record = record_with_binary(
+            "  - name: zz_missing_zz\n    failure_mode: warn at admission \
+             and mark the plugin degraded with reason `zz_missing`\n",
+        );
+        let err = enforce_os_dependency_parity(&record).unwrap_err();
+        assert_eq!(err.missing.len(), 1);
+        assert_eq!(err.missing[0].name, "zz_missing_zz");
+    }
+
+    /// The gate checks presence only: a present binary passes
+    /// whatever `min_version` the record names.
+    #[test]
+    fn the_gate_does_not_compare_min_version() {
+        let record = record_with_binary(
+            "  - name: sh\n    min_version: \"999.0.0\"\n    \
+             failure_mode: refuse to start\n",
+        );
+        assert!(enforce_os_dependency_parity(&record).is_ok());
+    }
+
+    /// The schema says what the two pins above show.
+    #[test]
+    fn the_schema_describes_the_gate_it_has() {
+        let schema: serde_json::Value =
+            serde_json::from_slice(super::super::schema::SCHEMA_V1_BYTES)
+                .unwrap();
+        let binaries = &schema["properties"]["required_binaries"];
+        let item = &binaries["items"]["properties"];
+        let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+        let list = text(&binaries["description"]);
+        assert!(list.contains("refuses the surface"), "{list}");
+        assert!(list.contains("presence only"), "{list}");
+        let min = text(&item["min_version"]["description"]);
+        assert!(min.contains("does not compare"), "{min}");
+        let mode = text(&item["failure_mode"]["description"]);
+        assert!(
+            mode.contains("the parity gate refuses the surface"),
+            "{mode}"
+        );
+    }
+
+    /// What install and admission run on a record: parse, validate,
+    /// and the parity gate.
+    fn install_and_admission_accept(yaml: &str) -> bool {
+        let record = PrivilegesV1::from_yaml(yaml).unwrap();
+        record.validate().is_ok()
+            && enforce_os_dependency_parity(&record).is_ok()
+    }
+
+    fn record_with_tail(tail: &str) -> String {
+        format!(
+            "schema_version: \"1.0\"\n\
+             plugin: org.evoframework.example\n\
+             owner: example\n\
+             isolation: oop\n\
+             has_os_dependencies: false\n\
+             capability_intent:\n  \
+             - id: state\n    need: keep state\n    \
+             access_path: filesystem/state\n    \
+             failure_mode: no-panic; structured event\n\
+             required_binaries: []\n\
+             required_kernel_modules: []\n\
+             required_system_services: []\n{tail}"
+        )
+    }
+
+    /// Install and admission do not run the verification commands: a
+    /// record whose only command fails on every host is accepted.
+    #[test]
+    fn install_and_admission_do_not_run_verification() {
+        let yaml = record_with_tail(
+            "verification:\n  commands: [\"false\"]\n  \
+             expected: [\"never true\"]\n\
+             host_provisioning:\n  debian:\n    systemd:\n      \
+             User: dynamic\n      SupplementaryGroups: []\n      \
+             CapabilityBoundingSet: []\n      AmbientCapabilities: []\n    \
+             capabilities: []\n    sudoers: []\n",
+        );
+        assert!(install_and_admission_accept(&yaml));
+    }
+
+    /// Install and admission do not compare `host_provisioning` with
+    /// the host: a record naming a group no host has, and the whole
+    /// filesystem writable, is accepted.
+    #[test]
+    fn install_and_admission_do_not_read_host_provisioning() {
+        let yaml = record_with_tail(
+            "verification:\n  commands: [\"true\"]\n  \
+             expected: [\"ok\"]\n\
+             host_provisioning:\n  debian:\n    systemd:\n      \
+             User: dynamic\n      \
+             SupplementaryGroups: [zz_no_such_group_zz]\n      \
+             CapabilityBoundingSet: []\n      AmbientCapabilities: []\n      \
+             ReadWritePaths: [\"/\"]\n    \
+             capabilities: []\n    sudoers: []\n",
+        );
+        assert!(install_and_admission_accept(&yaml));
+    }
+
+    /// The schema says what the two pins above show.
+    #[test]
+    fn the_schema_claims_no_check_install_and_admission_do_not_make() {
+        let schema: serde_json::Value =
+            serde_json::from_slice(super::super::schema::SCHEMA_V1_BYTES)
+                .unwrap();
+        let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+        let top = text(&schema["description"]);
+        assert!(
+            top.contains("do not refuse a host provisioned beyond the record"),
+            "{top}"
+        );
+        assert!(!top.contains("over-provisioning"), "{top}");
+        let verification = &schema["properties"]["verification"];
+        let commands = text(&verification["description"]);
+        assert!(
+            commands.contains("Install and admission do not run them"),
+            "{commands}"
+        );
+        let expected =
+            text(&verification["properties"]["expected"]["description"]);
+        assert!(!expected.contains("admission"), "{expected}");
+    }
+
     #[test]
     fn parity_failure_display_is_operator_readable() {
         let record = record_with(true, &["zz_missing_zz"]);

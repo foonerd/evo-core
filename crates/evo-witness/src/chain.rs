@@ -169,8 +169,10 @@ impl WitnessChain {
 
     /// Generate a fresh ed25519 signing key from the OS RNG.
     pub fn generate_signing_key() -> SigningKey {
-        use rand_core::OsRng;
-        SigningKey::generate(&mut OsRng)
+        use rand_core::{OsRng, RngCore};
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        SigningKey::from_bytes(&secret)
     }
 
     /// The verifying key matching the chain's signing key.
@@ -454,6 +456,18 @@ mod tests {
 
     fn chain() -> WitnessChain {
         WitnessChain::new(WitnessChain::generate_signing_key())
+    }
+
+    /// Each generated key is drawn fresh from the OS RNG: two keys
+    /// differ, and neither is the key of the all-zero seed.
+    #[test]
+    fn generated_signing_keys_are_fresh() {
+        let a = WitnessChain::generate_signing_key();
+        let b = WitnessChain::generate_signing_key();
+        let zero = SigningKey::from_bytes(&[0u8; 32]);
+        assert_ne!(a.to_bytes(), b.to_bytes());
+        assert_ne!(a.to_bytes(), zero.to_bytes());
+        assert_ne!(b.to_bytes(), zero.to_bytes());
     }
 
     fn issue_one(c: &WitnessChain, ts_ns: u64, op: &str) -> Witness {

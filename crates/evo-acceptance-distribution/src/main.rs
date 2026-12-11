@@ -6,16 +6,10 @@
 //! Identical to the production steward in every observable
 //! behaviour except one: the synthetic
 //! [`evo_acceptance_synthetic::ReloadPlugin`] is admitted
-//! in-process before the OOP discovery pass runs. This gives
-//! `T2.hot-reload-live-inproc` a Live-reload-capable plugin on the
-//! in-process path — distinct from the OOP path covered by
-//! `T2.hot-reload-live-oop` and `T2.hot-reload-blob-size-cap`.
-//!
-//! The two paths exercise different framework code: in-process
-//! Live skips the spawn / `prepare_for_live_reload` over-the-wire /
-//! successor-socket sequence and passes the `StateBlob` directly
-//! between calls on the same Plugin trait object. That's the
-//! validation gap T2.hot-reload-live-inproc closes.
+//! in-process before the OOP discovery pass runs, so a plugin
+//! that implements the live-reload methods sits on the
+//! in-process path. The steward performs no live reload, so a
+//! reload of it does not call those methods.
 //!
 //! Used only by acceptance scenarios. Production builds never ship
 //! this binary.

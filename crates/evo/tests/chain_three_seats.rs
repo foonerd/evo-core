@@ -35,7 +35,7 @@ use evo::domain_witness::runtime::{
     ChainRequester, DomainWitnessRuntime, NullEventEmitter, WitnessBroadcaster,
 };
 use evo_witness::{DomainStateOp, DomainWitness, NetworkEndpoint};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
@@ -227,7 +227,9 @@ impl Seat {
         use base64::engine::general_purpose::STANDARD;
         use base64::Engine;
 
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        let signing_key = SigningKey::from_bytes(&secret);
         let public_key_b64 =
             STANDARD.encode(signing_key.verifying_key().to_bytes());
 

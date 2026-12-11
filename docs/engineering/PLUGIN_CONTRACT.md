@@ -312,15 +312,17 @@ Plugins fail. The contract distinguishes:
 
 Wardens additionally declare their custody-failure semantics (what state the thing under custody is in when they fail) in the manifest.
 
-## 13. Hot Reload
+## 13. Reload
 
-Plugins declare in their manifest whether they support hot reload. Three values:
+A plugin declares in its manifest, with `lifecycle.mode`, what a reload does to it:
 
-| Declared | Steward behaviour on update |
+| Declared | Steward behaviour on reload |
 |----------|------------------------------|
-| `none` | Full unload-reload cycle. Custody is released; wardens quiesce fully. |
-| `restart` | Process restart (or in-process re-instantiation) without steward-wide disruption. Other plugins unaffected. |
-| `live` | Plugin accepts `reload_in_place` verb, performs internal re-init without losing custody. Rare; only wardens with well-defined internal state machines. |
+| `frozen` (default) | The reload is refused. A change takes effect when the steward restarts. |
+| `reactive-only` | The reload is acknowledged and nothing is torn down; the plugin reconfigures itself from framework substrates. |
+| `reload-cleanable` | The plugin is taken out of routing, unloaded, and admitted again from the bundle directory it was admitted from. A plugin admitted without one is refused. |
+
+No reload carries state from one instance to the next: the steward does not call `prepare_for_live_reload`, and `load_with_state` receives no state blob. State a plugin needs across a reload belongs in its durable persistence. The legacy `lifecycle.hot_reload` (`none` / `restart` / `live`) is parsed and not read.
 
 ## 14. What This Contract Does Not Promise Plugin Authors
 

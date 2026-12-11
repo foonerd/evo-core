@@ -59,7 +59,7 @@ async-trait = "0.1"
 # Version pinned to match evo-runtime-http (the transport crate
 # whose Dispatcher trait consumes the same StatusCode type).
 http = "1"
-ed25519-dalek = { version = "2.1", features = ["std"] }
+ed25519-dalek = "3"
 
 tokio = { version = "1.47", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -204,7 +204,7 @@ tracing-journald = "0.3"
 # framework does not force a specific format on /etc/shadow;
 # OS-standard password rotation via `passwd` keeps working
 # across distribution defaults.
-nix = { version = "0.30", default-features = false, features = ["user"] }
+nix = { version = "0.30", default-features = false, features = ["user", "fs"] }
 evo-shadow-crypt = { path = "../evo-shadow-crypt" }
 
 [dev-dependencies]

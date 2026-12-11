@@ -58,7 +58,9 @@ impl BearerTokenIssuer {
     /// steward's state directory; subsequent boots load it
     /// via [`Self::new`].
     pub fn generate_signing_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        SigningKey::from_bytes(&secret)
     }
 
     /// Borrow the verifying key for distribution to
@@ -147,6 +149,18 @@ mod tests {
 
     fn issuer() -> BearerTokenIssuer {
         BearerTokenIssuer::new(BearerTokenIssuer::generate_signing_key())
+    }
+
+    /// Each generated key is drawn fresh from the OS RNG: two keys
+    /// differ, and neither is the key of the all-zero seed.
+    #[test]
+    fn generated_signing_keys_are_fresh() {
+        let a = BearerTokenIssuer::generate_signing_key();
+        let b = BearerTokenIssuer::generate_signing_key();
+        let zero = SigningKey::from_bytes(&[0u8; 32]);
+        assert_ne!(a.to_bytes(), b.to_bytes());
+        assert_ne!(a.to_bytes(), zero.to_bytes());
+        assert_ne!(b.to_bytes(), zero.to_bytes());
     }
 
     #[test]

@@ -1,13 +1,10 @@
-# Synthetic live-reload plugin — out-of-process bundle manifest.
+# Synthetic reload plugin — out-of-process bundle manifest.
 #
-# Declares lifecycle.hot_reload = "live" so reload_plugin dispatches
-# to the OOP Live path (prepare_for_live_reload on the running
-# instance, spawn successor, load_with_state on the successor with
-# the blob the prior instance returned).
-#
-# The plugin records every prepare and load_with_state call to
-# {state_dir}/reload-events.log so the acceptance scenario can
-# observe the round-trip end-to-end.
+# Declares lifecycle.hot_reload = "live", which the steward parses
+# and does not read: with no lifecycle.mode the plugin is frozen,
+# and no reload carries state. The plugin records every load,
+# load_with_state, prepare and unload call to
+# {state_dir}/reload-events.log.
 
 [plugin]
 name = "org.evoframework.acceptance.reload-plugin"

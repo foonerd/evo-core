@@ -580,11 +580,13 @@ fn now_ns() -> u64 {
 mod tests {
     use super::*;
     use crate::domain_witness::chain::{DomainChain, DomainChainPersistence};
-    use rand_core::OsRng;
+    use rand_core::{OsRng, RngCore};
     use std::sync::Mutex;
 
     fn fresh_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        SigningKey::from_bytes(&secret)
     }
 
     fn endpoints() -> Vec<NetworkEndpoint> {

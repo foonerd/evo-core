@@ -35,6 +35,8 @@ anyhow = "1"
 evo = { path = "../evo" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "process"] }
 tempfile = "3"
+tar = "0.4"
+flate2 = "1"
 
 [lints]
 workspace = true

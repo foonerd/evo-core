@@ -19,7 +19,7 @@ evo = { path = "../evo" }
 evo-plugin-sdk = { path = "../evo-plugin-sdk" }
 evo-trust = { path = "../evo-trust" }
 
-ed25519-dalek = { version = "2.1", features = ["std", "pkcs8", "pem", "alloc"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem", "alloc"] }
 clap = { version = "4", features = ["derive", "string"] }
 anyhow = "1"
 base64 = "0.22"
@@ -66,8 +66,8 @@ rustix = { version = "0.38", default-features = false, features = ["process", "s
 # Integration tests generate deterministic ed25519 keys, write
 # PKCS#8 PEM private keys the tool reads via --key, and build
 # archives with custom top-level names to exercise the rename rule.
-ed25519-dalek = { version = "2.1", features = ["std", "pkcs8", "pem", "alloc"] }
-pkcs8 = { version = "0.10", features = ["pem"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem", "alloc"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
 tempfile = "3"
 tar = "0.4"
 flate2 = "1"

@@ -585,10 +585,12 @@ impl HeartbeatRuntime {
 mod tests {
     use super::*;
     use rand::rngs::OsRng;
+    use rand::RngCore;
 
     fn fresh_signing_key() -> SigningKey {
-        let mut rng = OsRng;
-        SigningKey::generate(&mut rng)
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        SigningKey::from_bytes(&secret)
     }
 
     #[test]

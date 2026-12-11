@@ -1192,22 +1192,25 @@ pub struct Lifecycle {
     pub autostart: bool,
     /// Whether the steward should restart this plugin after a crash.
     ///
-    /// **Bucket: Reserved.** Parsed for forward-compat; the steward's
-    /// out-of-process supervisor today reaps a crashed child and
-    /// deregisters its plugin without attempting a restart, regardless
-    /// of this flag's value. A future change adds a per-plugin restart
-    /// supervisor that consults this field plus `restart_budget`. Until
-    /// that lands the field is parsed but not acted on; the default
-    /// (true) is harmless under the current implementation.
+    /// **Bucket: Enforced.** Applies to a plugin the steward spawns
+    /// from its bundle directory. When the plugin's process exits
+    /// without the steward stopping it (a crash, a `kill`, an exit of
+    /// its own), the steward reaps the process, takes the plugin out
+    /// of routing and retracts the subject addressings it claimed.
+    /// With `true` the steward admits the plugin again from the same
+    /// directory one second later, within [`Self::restart_budget`];
+    /// with `false` the plugin stays out. A plugin the operator has
+    /// disabled is not restarted.
     #[serde(default = "default_true")]
     pub restart_on_crash: bool,
-    /// Maximum number of restarts permitted within a rolling one-hour window
-    /// before the steward gives up and de-registers the plugin.
+    /// Maximum number of restarts permitted within a rolling one-hour
+    /// window.
     ///
-    /// **Bucket: Reserved.** Bounded with `restart_on_crash`; both
-    /// fields graduate together when the restart supervisor lands.
-    /// Today the field is parsed but does not influence supervisor
-    /// behaviour because no restart attempt is made.
+    /// **Bucket: Enforced.** A restart whose admission fails counts
+    /// against the budget and is tried again one second later while
+    /// the budget lasts. Once the budget is spent the plugin stays out
+    /// until it is installed again or the steward restarts. `0` allows
+    /// no restart.
     #[serde(default = "default_restart_budget")]
     pub restart_budget: u32,
     /// Plugin author's signal that this plugin is normally
@@ -1226,27 +1229,11 @@ pub struct Lifecycle {
     /// influences admission or refusal decisions.
     #[serde(default)]
     pub recommended_essential: bool,
-    /// Per-plugin override for the framework's live-reload state
-    /// blob size cap, in bytes.
+    /// Per-plugin cap, in bytes, on a live-reload state blob.
     ///
-    /// When a plugin returns a state blob from
-    /// `prepare_for_live_reload` whose payload exceeds the
-    /// effective cap, the framework refuses the live-reload and
-    /// leaves the previous instance running. Resolution order:
-    ///
-    /// - When `live_blob_max` is set, the framework uses it as the
-    ///   per-plugin cap, clamped to the absolute hard ceiling
-    ///   ([`crate::contract::MAX_LIVE_RELOAD_BLOB_BYTES`], 64 MiB).
-    /// - When `live_blob_max` is unset, the framework uses the
-    ///   default soft cap
-    ///   ([`crate::contract::DEFAULT_LIVE_RELOAD_BLOB_BYTES`], 16 MiB).
-    /// - Regardless of declaration, blobs above the hard ceiling
-    ///   are always refused — at that scale the plugin should be
-    ///   using durable persistence rather than live-reload state
-    ///   transfer.
-    ///
-    /// **Bucket: Enforced.** The steward consults this at every
-    /// `Live` reload attempt to compute the effective cap.
+    /// **Bucket: Reserved.** Parsed and not read: the steward
+    /// carries no state blob across a reload (a reload dispatches
+    /// on [`Lifecycle::mode`]), so there is no blob to cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_blob_max: Option<u64>,
     /// Per-plugin lifecycle mode. Declares how the framework
@@ -1781,23 +1768,21 @@ fn default_admit_deadline_ms() -> u64 {
     5000
 }
 
-/// Legacy hot-reload policy. Superseded by [`LifecycleMode`] as
-/// the canonical lifecycle-dispatch declaration; preserved for
-/// back-compat parsing on manifests authored against the
-/// previous schema.
+/// Legacy hot-reload policy: the values of [`Lifecycle::hot_reload`].
+/// Superseded by [`LifecycleMode`]. Parsed so manifests authored
+/// against the previous schema still admit; the steward does not
+/// read it.
 #[derive(
     Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum HotReloadPolicy {
-    /// Full unload-reload cycle on update.
+    /// `none`. Not read.
     #[default]
     None,
-    /// Process restart (or re-instantiation) on update without wider
-    /// disruption.
+    /// `restart`. Not read.
     Restart,
-    /// Plugin accepts a `reload_in_place` verb; custody retained across
-    /// update.
+    /// `live`. Not read: no reload carries state.
     Live,
 }
 
@@ -4867,6 +4852,136 @@ modes = []
             .expect("base fixture must remain valid");
         assert!(m.capabilities.delivery.is_none());
         assert!(m.capabilities.composition.is_none());
+    }
+
+    /// `docs/engineering/PLUGIN_PACKAGING.md` files the lifecycle
+    /// fields as this module does: `mode` is enforced, `hot_reload`
+    /// is legacy and read by nothing, and the example manifest
+    /// declares `mode`.
+    #[test]
+    fn the_packaging_doc_files_hot_reload_as_legacy_and_mode_as_enforced() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/engineering/PLUGIN_PACKAGING.md"
+        );
+        let doc = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        let section = |start: &str, end: &str| -> &str {
+            let from = doc
+                .find(start)
+                .unwrap_or_else(|| panic!("no {start:?} in {path}"));
+            let len = doc[from..]
+                .find(end)
+                .unwrap_or_else(|| panic!("no {end:?} after {start:?}"));
+            &doc[from..from + len]
+        };
+        let enforced = section(
+            "**Enforced** (acted on by the steward at runtime):",
+            "**Reserved**",
+        );
+        let reserved = section(
+            "**Reserved** (parsed and preserved",
+            "A field added to the manifest schema",
+        );
+        assert!(enforced.contains("- `lifecycle.mode` —"), "{enforced}");
+        assert!(!enforced.contains("lifecycle.hot_reload"), "{enforced}");
+        assert!(
+            reserved.contains("- `lifecycle.hot_reload` —"),
+            "{reserved}"
+        );
+        for line in doc.lines() {
+            assert!(
+                !(line.contains("reload_plugin")
+                    && line.contains("hot_reload")),
+                "the steward's reload does not read hot_reload: {line}"
+            );
+        }
+
+        let example = section("### 2.1 Functional plugin manifest", "\n```\n");
+        let table = &example[example
+            .find("[lifecycle]\n")
+            .expect("the example has a [lifecycle] table")
+            + "[lifecycle]\n".len()..];
+        let table = &table[..table.find("\n[").unwrap_or(table.len())];
+        assert!(!table.contains("hot_reload"), "{table}");
+        assert!(table.contains("mode = \"frozen\""), "{table}");
+        let lifecycle: Lifecycle =
+            toml::from_str(table).expect("the example [lifecycle] parses");
+        assert_eq!(lifecycle.mode, LifecycleMode::Frozen);
+    }
+
+    /// The engineering documents promise no live reload: nothing
+    /// carries state across a reload, so `live_blob_max` is filed
+    /// as not read, the plugin contract describes reloads by
+    /// `lifecycle.mode`, and the schema reference marks
+    /// `hot_reload` optional and legacy.
+    #[test]
+    fn the_engineering_docs_promise_no_live_reload() {
+        let read = |name: &str| {
+            let path = format!(
+                "{}/../../docs/engineering/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {path}: {e}"))
+        };
+        let between = |doc: &str, start: &str, end: &str| -> String {
+            let from =
+                doc.find(start).unwrap_or_else(|| panic!("no {start:?}"));
+            let len = doc[from..]
+                .find(end)
+                .unwrap_or_else(|| panic!("no {end:?} after {start:?}"));
+            doc[from..from + len].to_string()
+        };
+
+        let packaging = read("PLUGIN_PACKAGING.md");
+        let enforced = between(
+            &packaging,
+            "**Enforced** (acted on by the steward at runtime):",
+            "**Reserved**",
+        );
+        let reserved = between(
+            &packaging,
+            "**Reserved** (parsed and preserved",
+            "A field added to the manifest schema",
+        );
+        assert!(!enforced.contains("live_blob_max"), "{enforced}");
+        assert!(
+            reserved.contains("- `lifecycle.live_blob_max` —"),
+            "{reserved}"
+        );
+
+        let contract = read("PLUGIN_CONTRACT.md");
+        let reload = between(&contract, "## 13. ", "## 14. ");
+        assert!(reload.contains("`lifecycle.mode`"), "{reload}");
+        assert!(reload.contains("No reload carries state"), "{reload}");
+        assert!(!reload.contains("reload_in_place"), "{reload}");
+
+        let schemas = read("SCHEMAS.md");
+        let skeleton = schemas
+            .lines()
+            .find(|l| l.starts_with("hot_reload = "))
+            .expect("the manifest skeleton names hot_reload");
+        assert!(!skeleton.contains("# required"), "{skeleton}");
+        let row = schemas
+            .lines()
+            .find(|l| l.starts_with("| `hot_reload` |"))
+            .expect("the [lifecycle] table names hot_reload");
+        assert!(row.contains("| no |"), "{row}");
+        assert!(
+            schemas
+                .lines()
+                .any(|l| l.starts_with("| `mode` | enum | no |")),
+            "the [lifecycle] table names mode"
+        );
+    }
+
+    #[test]
+    fn a_lifecycle_declaring_only_hot_reload_gets_the_frozen_mode() {
+        let lifecycle: Lifecycle = toml::from_str("hot_reload = \"live\"")
+            .expect("hot_reload alone parses");
+        assert_eq!(lifecycle.hot_reload, HotReloadPolicy::Live);
+        assert_eq!(lifecycle.mode, LifecycleMode::Frozen);
     }
 
     #[test]
