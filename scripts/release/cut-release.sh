@@ -239,13 +239,19 @@ commit_cut_version_and_tag() {
         fi
         if [[ -n "$(git status --porcelain)" ]]; then
             git add -A
+            # This function is invoked as `... || die`, which turns
+            # set -e off for the whole subshell. A refused commit must
+            # exit on its own, or the tag lands on the previous tip
+            # and the cut continues.
+            # The subject cannot carry the version. The UI hook treats
+            # a 0.1.x string in the message as a public leak.
             GIT_AUTHOR_NAME="${CUT_COMMIT_NAME}" \
                 GIT_AUTHOR_EMAIL="${CUT_COMMIT_EMAIL}" \
                 GIT_COMMITTER_NAME="${CUT_COMMIT_NAME}" \
                 GIT_COMMITTER_EMAIL="${CUT_COMMIT_EMAIL}" \
-                git commit -m "cut(${CUT_V}): set cut version"
+                git commit -m "Set the cut version." || exit 1
         fi
-        tag_head "${repo_name}"
+        tag_head "${repo_name}" || exit 1
     ) || die "${repo_name}: write cut version / tag failed"
 }
 
@@ -285,18 +291,28 @@ tag_cut_tip() {
 }
 
 watch_workflow_run() {
-    local repo="$1" workflow="$2" label="$3"
-    local before run_id cand
-    before="$(gh run list --repo "${repo}" --workflow="${workflow}" \
-        --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+    local repo="$1" workflow="$2" label="$3" since_epoch="$4"
+    local run_id cand waited
     run_id=""
-    for _ in $(seq 1 45); do
-        sleep 4
+    waited=0
+    # The Actions list lags the dispatch. Comparing the single newest
+    # id for three minutes refused a cut whose run had already started.
+    # Scan recent workflow_dispatch runs and take one created at or
+    # after this dispatch.
+    for _ in $(seq 1 180); do
+        sleep 5
+        waited=$((waited + 5))
         cand="$(gh run list --repo "${repo}" --workflow="${workflow}" \
-            --limit 1 --json databaseId --jq '.[0].databaseId')"
-        if [[ -n "${cand}" && "${cand}" != "${before}" ]]; then
+            --event workflow_dispatch --limit 20 \
+            --json databaseId,createdAt \
+            --jq '[.[] | select((.createdAt | fromdateiso8601) >= '"${since_epoch}"')] | sort_by(.createdAt) | last | .databaseId // empty')" \
+            || die "could not list ${workflow} runs"
+        if [[ -n "${cand}" ]]; then
             run_id="${cand}"
             break
+        fi
+        if (( waited % 60 == 0 )); then
+            log "still waiting for ${label} (${waited}s)"
         fi
     done
     [[ -n "${run_id}" ]] || die "no ${label} run appeared for ${workflow}"
@@ -319,13 +335,16 @@ dispatch_public_cut() {
 
     # Piece mints + sibling Release belt-check + channel live inside
     # cut.yml. Workstation only kicks it; tag alone is not a cut.
+    local since_epoch
+    # Slack covers a workstation clock a few seconds ahead of GitHub.
+    since_epoch="$(( $(date -u +%s) - 30 ))"
     log "dispatch cut.yml -f tag=${TAG} -f channel=${CHANNEL}"
     gh workflow run cut.yml \
         --repo foonerd/evo-device-audio \
         -f "tag=${TAG}" \
         -f "channel=${CHANNEL}" \
         || die "failed to dispatch public cut.yml for ${TAG}"
-    watch_workflow_run foonerd/evo-device-audio cut.yml "cut.yml through-and-through"
+    watch_workflow_run foonerd/evo-device-audio cut.yml "cut.yml through-and-through" "${since_epoch}"
     log "public cut PASS for ${TAG} (releases + pieces + bake + channel ${CHANNEL})"
 }
 
