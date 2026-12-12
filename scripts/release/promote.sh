@@ -662,7 +662,15 @@ log_step "Step 8/8: Applying staging to public main"
     rm -rf "${PRESERVED_WORKFLOWS}"
 
     git add -A
-    git commit --signoff -m "release ${TAG}"
+    # A release whose public tree matches the previous tag has nothing
+    # to squash. git commit exits 1 in that case, and the cut was
+    # refusing core before audio ever ran. The new tag still has to
+    # point at this commit. Any other commit failure still stops.
+    if git diff --cached --quiet; then
+        log_step "Public tree matches ${PREV_TAG}; tagging that commit"
+    else
+        git commit --signoff -m "release ${TAG}"
+    fi
     if [[ ${ALLOW_RETAG} -eq 1 ]]; then
         git tag -f "${TAG}"
     else
