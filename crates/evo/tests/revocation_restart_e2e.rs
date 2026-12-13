@@ -71,6 +71,32 @@ struct Steward {
     web: reqwest::Client,
 }
 
+/// True when the steward's listener completes a handshake with `ca`.
+/// A signature failure means the file on disk is not the certificate
+/// the process is serving yet.
+async fn handshake_trusts(ca: &[u8], port: u16) -> bool {
+    let Ok(certificate) = reqwest::Certificate::from_pem(ca) else {
+        return false;
+    };
+    let Ok(web) = reqwest::Client::builder()
+        .add_root_certificate(certificate)
+        .tls_built_in_root_certs(false)
+        .danger_accept_invalid_hostnames(true)
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    web.get(format!(
+        "https://127.0.0.1:{port}/api/v1/_observatory/recent"
+    ))
+    .header("x-forwarded-for", "203.0.113.7")
+    .send()
+    .await
+    .is_ok()
+}
+
 impl Steward {
     /// Start the steward over `dir`, or start it again over what an
     /// earlier start left there, and wait for its HTTPS listener. The
@@ -79,33 +105,37 @@ impl Steward {
     async fn start(dir: &Path) -> Self {
         let (mut child, port) = Self::launch(dir);
 
-        // Up when its own local socket answers and its listener takes
-        // a connection. The steward binds the socket only after its
-        // HTTPS boot, so a port another test's steward took in the
-        // meantime cannot pass for this one; the certificate authority
-        // is on disk by then.
+        // Up when its own local socket answers, its listener takes a
+        // connection, and a handshake trusts the certificate authority
+        // on disk. The file is left behind by the previous start, so
+        // its existence is not the certificate the new process is
+        // serving. The client that stops on existence fails the
+        // signature check while the boot is still installing the leaf.
         let authority = dir.join("state/https/ca.crt");
         let socket = dir.join("evo.sock");
         let listener = SocketAddr::from(([127, 0, 0, 1], port));
         let until = Instant::now() + Duration::from_secs(60);
-        loop {
+        let trusted = loop {
             if let Some(status) = child.try_wait().expect("try_wait") {
                 panic!("the steward ended at once: {status}");
             }
-            if authority.exists()
-                && UnixStream::connect(&socket).is_ok()
+            if UnixStream::connect(&socket).is_ok()
                 && TcpStream::connect_timeout(
                     &listener,
                     Duration::from_millis(200),
                 )
                 .is_ok()
             {
-                break;
+                if let Ok(ca) = std::fs::read(&authority) {
+                    if !ca.is_empty() && handshake_trusts(&ca, port).await {
+                        break ca;
+                    }
+                }
             }
             assert!(Instant::now() < until, "the steward never answered");
             tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Self::attach(child, dir, port)
+        };
+        Self::attach(child, dir, port, trusted)
     }
 
     /// Start the steward again over `dir` and wait for its local
@@ -126,7 +156,12 @@ impl Steward {
             assert!(Instant::now() < until, "the steward never answered");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Self::attach(child, dir, port)
+        Self::attach(
+            child,
+            dir,
+            port,
+            std::fs::read(dir.join("state/https/ca.crt")).expect("ca.crt"),
+        )
     }
 
     /// Whether the HTTPS listener takes a connection.
@@ -222,10 +257,8 @@ discovery_enabled = false
     }
 
     /// The steward started over `dir`, with a client that trusts the
-    /// certificate authority its first start made.
-    fn attach(child: Child, dir: &Path, port: u16) -> Self {
-        let authority = dir.join("state/https/ca.crt");
-        let ca = std::fs::read(&authority).expect("ca.crt");
+    /// certificate authority `ca` the handshake just accepted.
+    fn attach(child: Child, dir: &Path, port: u16, ca: Vec<u8>) -> Self {
         let web = reqwest::Client::builder()
             .add_root_certificate(
                 reqwest::Certificate::from_pem(&ca).expect("ca pem"),

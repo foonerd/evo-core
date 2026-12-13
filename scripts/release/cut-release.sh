@@ -321,6 +321,40 @@ watch_workflow_run() {
         || die "${label} run ${run_id} failed"
 }
 
+# Gaps in the workflow text cut.yml will dispatch. Empty output means
+# the file cross-builds both updater helpers and stages them into the
+# steward slot. wait-for-piece-slots.sh requires those two binaries.
+# promote.sh keeps the public workflow and strips the eng copy, so the
+# eng file is not the one GitHub runs.
+public_mint_workflow_gaps() {
+    local wf="$1"
+    if [[ -z "${wf}" ]]; then
+        echo "publish-pieces.yml is empty"
+        return 0
+    fi
+    grep -q -- '-p evo-apply-update' <<<"${wf}" \
+        || echo "no cross-build of -p evo-apply-update"
+    grep -q -- '--bin evo-apply-update-worker' <<<"${wf}" \
+        || echo "no --bin evo-apply-update-worker"
+    grep -q 'for helper in evo-apply-update evo-apply-update-worker' <<<"${wf}" \
+        || echo "no stage loop for both helpers"
+}
+
+# Refuse before dispatch. cut.yml runs publish-pieces.yml from
+# refs/tags/${TAG}, then wait-slots polls for 7200s. The v0.1.13.6 tag
+# workflow did not build the helpers, and that poll sat until a later
+# commit on public main was dispatched by hand. A tag whose workflow
+# cannot mint the files exits here, in seconds.
+refuse_public_mint_before_wait() {
+    local wf gaps
+    wf="$(git -C "${AUDIO_PUB}" show "refs/tags/${TAG}:.github/workflows/publish-pieces.yml" 2>/dev/null || true)"
+    gaps="$(public_mint_workflow_gaps "${wf}")"
+    if [[ -n "${gaps}" ]]; then
+        die "public refs/tags/${TAG} publish-pieces.yml cannot mint the updater helpers wait-slots requires (${gaps//$'\n'/; }). promote keeps this public file and strips the eng workflow. Refusing before the 7200s wait."
+    fi
+    log "public refs/tags/${TAG} publish-pieces.yml builds and stages both updater helpers"
+}
+
 dispatch_public_cut() {
     log "=== Public cut.yml (mint → wait → bake) for ${TAG} ==="
     if (( SKIP_PUBLIC_CUT == 1 )); then
@@ -332,6 +366,7 @@ dispatch_public_cut() {
         return 0
     fi
     command -v gh >/dev/null || die "gh CLI required to dispatch public cut"
+    refuse_public_mint_before_wait
 
     # Piece mints + sibling Release belt-check + channel live inside
     # cut.yml. Workstation only kicks it; tag alone is not a cut.
