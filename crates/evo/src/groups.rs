@@ -39,8 +39,9 @@ use tokio::sync::broadcast;
 
 use crate::happenings::{Happening, HappeningBus};
 use crate::persistence::{
-    PersistedGroup, PersistedGroupMember, PersistenceError, PersistenceStore,
-    DEFAULT_GROUP_LEADER_MS,
+    check_member_delay_ms, clock_topology_for_devices, GroupClockTopology,
+    PersistedGroup, PersistedGroupMember, PersistedGroupMemberKind,
+    PersistenceError, PersistenceStore, DEFAULT_GROUP_LEADER_MS,
 };
 
 /// Maximum length of a group display name (operator-editable).
@@ -118,10 +119,119 @@ pub struct Group {
     /// wire op writes it. Default 200 ms.
     #[serde(default = "default_leader_ms_for_group")]
     pub leader_ms: u32,
+    /// Group ids of the groups that are members of this group,
+    /// never device ids: [`Self::members`] stays device ids. Depth
+    /// stops at two, so a group listed here holds no groups of its
+    /// own. Always serialized; empty for a group with no member
+    /// groups.
+    #[serde(default)]
+    pub member_groups: Vec<String>,
+    /// How clock sync is shaped for this group, chosen from the
+    /// number of distinct devices in it: the group's own device
+    /// members plus the device members of each group in
+    /// [`Self::member_groups`], no further. Thirty devices or fewer
+    /// is `flat_fanout`; thirty-one or more is `two_hop`. Derived
+    /// on read, never stored. Always serialized.
+    #[serde(default = "default_clock_topology_for_group")]
+    pub clock_topology: GroupClockTopology,
+    /// The delay of each current member: devices in
+    /// [`Self::members`] order, then groups in
+    /// [`Self::member_groups`] order. A member with no delay set
+    /// reads 0. Always serialized. The receiver adds this device's own
+    /// device-kind delay to its render time, and a group-kind delay is
+    /// the parent delay for the devices in that member group, and is
+    /// not added as this device's own delay.
+    #[serde(default)]
+    pub member_delays: Vec<MemberDelay>,
+}
+
+/// One entry of [`Group::member_delays`]: the delay of a member,
+/// named by kind and id. A device and a group that share an id
+/// string have separate entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberDelay {
+    /// Whether the member is a device or a group.
+    pub kind: evo_witness::GroupMemberKind,
+    /// Device id or group id of the member.
+    pub member_id: String,
+    /// Delay in milliseconds, 0 through 2000.
+    pub delay_ms: u32,
+}
+
+/// The delays of a group's current members, in record order. `delay`
+/// answers for one member; a member it knows nothing about reads 0.
+fn member_delay_entries(
+    members: &[String],
+    member_groups: &[String],
+    mut delay: impl FnMut(evo_witness::GroupMemberKind, &str) -> u32,
+) -> Vec<MemberDelay> {
+    use evo_witness::GroupMemberKind;
+    let mut out = Vec::with_capacity(members.len() + member_groups.len());
+    for id in members {
+        out.push(MemberDelay {
+            kind: GroupMemberKind::Device,
+            member_id: id.clone(),
+            delay_ms: delay(GroupMemberKind::Device, id),
+        });
+    }
+    for id in member_groups {
+        out.push(MemberDelay {
+            kind: GroupMemberKind::Group,
+            member_id: id.clone(),
+            delay_ms: delay(GroupMemberKind::Group, id),
+        });
+    }
+    out
+}
+
+fn persisted_kind(
+    kind: evo_witness::GroupMemberKind,
+) -> PersistedGroupMemberKind {
+    match kind {
+        evo_witness::GroupMemberKind::Device => {
+            PersistedGroupMemberKind::Device
+        }
+        evo_witness::GroupMemberKind::Group => PersistedGroupMemberKind::Group,
+    }
 }
 
 fn default_leader_ms_for_group() -> u32 {
     DEFAULT_GROUP_LEADER_MS
+}
+
+fn default_clock_topology_for_group() -> GroupClockTopology {
+    GroupClockTopology::FlatFanout
+}
+
+/// Clock shape of a projected group: its own device ids plus the
+/// device ids of each member group, no further. The chooser is the
+/// persistence layer's, so the count rule is written once.
+fn projected_clock_topology(
+    projection: &crate::domain_witness::projection::DomainStateView,
+    group: &crate::domain_witness::projection::GroupProjection,
+) -> GroupClockTopology {
+    let own = group.members.iter().map(String::as_str);
+    let nested = group
+        .member_groups
+        .iter()
+        .filter_map(|id| projection.groups.get(id))
+        .flat_map(|g| g.members.iter().map(String::as_str));
+    clock_topology_for_devices(own.chain(nested))
+}
+
+/// Split persisted member rows into device ids and group ids.
+fn split_persisted_members(
+    rows: Vec<PersistedGroupMember>,
+) -> (Vec<String>, Vec<String>) {
+    let mut devices = Vec::new();
+    let mut groups = Vec::new();
+    for row in rows {
+        match row.kind {
+            PersistedGroupMemberKind::Device => devices.push(row.member_id),
+            PersistedGroupMemberKind::Group => groups.push(row.member_id),
+        }
+    }
+    (devices, groups)
 }
 
 /// Substrate-mutation event the GroupStore emits on its
@@ -421,6 +531,9 @@ impl GroupStore {
             }
             DomainStateOp::RenameGroup { group_id, .. }
             | DomainStateOp::AddMemberToGroup { group_id, .. }
+            | DomainStateOp::AddGroupToGroup { group_id, .. }
+            | DomainStateOp::RemoveGroupFromGroup { group_id, .. }
+            | DomainStateOp::SetMemberDelay { group_id, .. }
             | DomainStateOp::RemoveMemberFromGroup { group_id, .. }
             | DomainStateOp::SetGroupLeader { group_id, .. }
             | DomainStateOp::SetGroupLeaderMs { group_id, .. }
@@ -436,6 +549,11 @@ impl GroupStore {
                 }
             }
             DomainStateOp::MoveMember {
+                from_group_id,
+                to_group_id,
+                ..
+            }
+            | DomainStateOp::MoveGroupToGroup {
                 from_group_id,
                 to_group_id,
                 ..
@@ -540,7 +658,69 @@ impl GroupStore {
             pinned_source_host,
             effective_leader,
             leader_ms: group.leader_ms,
+            member_groups: group.member_groups.clone(),
+            clock_topology: projected_clock_topology(projection, group),
+            member_delays: member_delay_entries(
+                &group.members,
+                &group.member_groups,
+                |kind, id| {
+                    group
+                        .member_delays
+                        .get(&(kind, id.to_string()))
+                        .copied()
+                        .unwrap_or(0)
+                },
+            ),
         }
+    }
+
+    /// The delay of each persisted member, in the order given. Each is
+    /// read from the store, so a member with no stored delay reads 0.
+    async fn persisted_member_delays(
+        &self,
+        group_id: &str,
+        members: &[String],
+        member_groups: &[String],
+    ) -> Result<Vec<MemberDelay>, GroupError> {
+        use evo_witness::GroupMemberKind;
+        let mut out = Vec::with_capacity(members.len() + member_groups.len());
+        for (kind, ids) in [
+            (GroupMemberKind::Device, members),
+            (GroupMemberKind::Group, member_groups),
+        ] {
+            for id in ids {
+                let delay_ms = self
+                    .persistence
+                    .member_delay(group_id, persisted_kind(kind), id)
+                    .await?;
+                out.push(MemberDelay {
+                    kind,
+                    member_id: id.clone(),
+                    delay_ms,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Member groups, member delays and clock shape of a persisted
+    /// group, for the paths that read the persistence rows because no
+    /// chain is bound. The shape comes from the store's
+    /// `group_clock_topology`.
+    async fn persisted_group_facts(
+        &self,
+        group_id: &str,
+    ) -> Result<(Vec<String>, Vec<MemberDelay>, GroupClockTopology), GroupError>
+    {
+        let (members, member_groups) = split_persisted_members(
+            self.persistence.list_group_members(group_id).await?,
+        );
+        let member_delays = self
+            .persisted_member_delays(group_id, &members, &member_groups)
+            .await?;
+        let clock_topology =
+            self.persistence.group_clock_topology(group_id).await?;
+        Ok((member_groups, member_delays, clock_topology))
     }
 
     /// Create a new group with the supplied display and
@@ -580,11 +760,11 @@ impl GroupStore {
                 .await?;
             for device_id in &members {
                 self.persistence
-                    .put_group_member(PersistedGroupMember {
-                        group_id: group_id.0.clone(),
-                        device_id: device_id.clone(),
-                        joined_at_ms: now_ms,
-                    })
+                    .put_group_member(PersistedGroupMember::device(
+                        group_id.0.clone(),
+                        device_id.clone(),
+                        now_ms,
+                    ))
                     .await?;
             }
         }
@@ -598,6 +778,11 @@ impl GroupStore {
             pinned_source_host: None,
             leader_ms: DEFAULT_GROUP_LEADER_MS,
             effective_leader,
+            member_groups: Vec::new(),
+            clock_topology: clock_topology_for_devices(
+                members.iter().map(String::as_str),
+            ),
+            member_delays: member_delay_entries(&members, &[], |_, _| 0),
         };
         self.emit(Happening::GroupCreated {
             group_id: group_id.0,
@@ -676,7 +861,7 @@ impl GroupStore {
                     .list_group_members(group_id)
                     .await?
                     .into_iter()
-                    .map(|m| m.device_id)
+                    .filter_map(PersistedGroupMember::into_device_id)
                     .collect();
                 let mut new_members_for_cmp = members.clone();
                 prior_members_for_cmp.sort();
@@ -688,6 +873,8 @@ impl GroupStore {
                         &pinned_source_host,
                         &None,
                     );
+                    let (member_groups, member_delays, clock_topology) =
+                        self.persisted_group_facts(group_id).await?;
                     return Ok(Group {
                         group_id: GroupId(group_id.to_string()),
                         display_name: display,
@@ -697,6 +884,9 @@ impl GroupStore {
                         modified_at_ms: row.modified_at_ms,
                         leader_ms: row.leader_ms,
                         effective_leader,
+                        member_groups,
+                        clock_topology,
+                        member_delays,
                     });
                 }
             }
@@ -726,7 +916,7 @@ impl GroupStore {
             .list_group_members(group_id)
             .await?
             .into_iter()
-            .map(|m| m.device_id)
+            .filter_map(PersistedGroupMember::into_device_id)
             .collect();
         for dev in &prior_members {
             if !members.contains(dev) {
@@ -735,15 +925,17 @@ impl GroupStore {
         }
         for dev in &members {
             self.persistence
-                .put_group_member(PersistedGroupMember {
-                    group_id: group_id.to_string(),
-                    device_id: dev.clone(),
-                    joined_at_ms: now_ms,
-                })
+                .put_group_member(PersistedGroupMember::device(
+                    group_id.to_string(),
+                    dev.clone(),
+                    now_ms,
+                ))
                 .await?;
         }
         let effective_leader =
             resolve_effective_leader(&members, &existing_pin, &None);
+        let (member_groups, member_delays, clock_topology) =
+            self.persisted_group_facts(group_id).await?;
         let group = Group {
             group_id: GroupId(group_id.to_string()),
             display_name: display.clone(),
@@ -753,6 +945,9 @@ impl GroupStore {
             modified_at_ms: now_ms,
             leader_ms: existing_leader_ms,
             effective_leader,
+            member_groups,
+            clock_topology,
+            member_delays,
         };
         if was_new {
             self.emit(Happening::GroupCreated {
@@ -789,13 +984,14 @@ impl GroupStore {
         let Some(row) = self.persistence.get_group(group_id).await? else {
             return Ok(None);
         };
-        let members: Vec<String> = self
-            .persistence
-            .list_group_members(group_id)
-            .await?
-            .into_iter()
-            .map(|m| m.device_id)
-            .collect();
+        let (members, member_groups) = split_persisted_members(
+            self.persistence.list_group_members(group_id).await?,
+        );
+        let clock_topology =
+            self.persistence.group_clock_topology(group_id).await?;
+        let member_delays = self
+            .persisted_member_delays(group_id, &members, &member_groups)
+            .await?;
         let effective_leader =
             resolve_effective_leader(&members, &row.pinned_source_host, &None);
         Ok(Some(Group {
@@ -807,6 +1003,9 @@ impl GroupStore {
             pinned_source_host: row.pinned_source_host,
             leader_ms: row.leader_ms,
             effective_leader,
+            member_groups,
+            clock_topology,
+            member_delays,
         }))
     }
 
@@ -827,13 +1026,18 @@ impl GroupStore {
         let rows = self.persistence.list_groups().await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let members: Vec<String> = self
-                .persistence
-                .list_group_members(&row.group_id)
-                .await?
-                .into_iter()
-                .map(|m| m.device_id)
-                .collect();
+            let (members, member_groups) = split_persisted_members(
+                self.persistence.list_group_members(&row.group_id).await?,
+            );
+            let clock_topology =
+                self.persistence.group_clock_topology(&row.group_id).await?;
+            let member_delays = self
+                .persisted_member_delays(
+                    &row.group_id,
+                    &members,
+                    &member_groups,
+                )
+                .await?;
             let effective_leader = resolve_effective_leader(
                 &members,
                 &row.pinned_source_host,
@@ -848,6 +1052,9 @@ impl GroupStore {
                 pinned_source_host: row.pinned_source_host,
                 leader_ms: row.leader_ms,
                 effective_leader,
+                member_groups,
+                clock_topology,
+                member_delays,
             });
         }
         Ok(out)
@@ -938,11 +1145,11 @@ impl GroupStore {
             && self.persistence.get_group(group_id).await?.is_some()
         {
             self.persistence
-                .put_group_member(PersistedGroupMember {
-                    group_id: group_id.to_string(),
-                    device_id: device_id.clone(),
-                    joined_at_ms: now_ms,
-                })
+                .put_group_member(PersistedGroupMember::device(
+                    group_id.to_string(),
+                    device_id.clone(),
+                    now_ms,
+                ))
                 .await?;
             if !already_present {
                 if let Some(mut row) =
@@ -967,6 +1174,302 @@ impl GroupStore {
                 at: std::time::SystemTime::now(),
             })
             .await;
+            self.broadcast(GroupChange::Updated(group.clone()));
+        }
+        Ok(group)
+    }
+
+    /// Add a group to a group. The member is a group, so it is
+    /// recorded as a group member and never as a device:
+    /// [`Group::members`] stays device ids.
+    ///
+    /// The admission rule is the one the persistence stores run
+    /// (`check_group_member_admission` in the persistence module):
+    /// a group is not its own member, both groups must exist,
+    /// depth stops at two (Group -> Group -> Device), and a group
+    /// has one immediate parent. It runs before anything is
+    /// appended: on the chain projection when the chain is
+    /// canonical, inside the persistence store when it is not. A
+    /// refused add appends nothing and writes nothing. Adding
+    /// the same pair again is idempotent and appends nothing.
+    pub async fn add_member_group(
+        &self,
+        group_id: &str,
+        member_group_id: &str,
+    ) -> Result<Group, GroupError> {
+        let member_group_id = validate_member_id(member_group_id)?;
+        let already_present = match self.witness_runtime.load_full() {
+            Some(runtime) => {
+                let projection = runtime.current_projection();
+                projection.check_group_in_group(group_id, &member_group_id)?;
+                projection.groups.get(group_id).is_some_and(|g| {
+                    g.member_groups.iter().any(|m| m == &member_group_id)
+                })
+            }
+            None => self
+                .persistence
+                .list_group_members(group_id)
+                .await?
+                .iter()
+                .any(|m| {
+                    m.kind == PersistedGroupMemberKind::Group
+                        && m.member_id == member_group_id
+                }),
+        };
+        if !already_present {
+            self.chain_append(evo_witness::DomainStateOp::AddGroupToGroup {
+                group_id: group_id.to_string(),
+                member_group_id: member_group_id.clone(),
+            })
+            .await?;
+        }
+        // Persistence write-through only when the chain is not
+        // canonical (test fixtures / pre-binding boot window).
+        // The store runs the admission rule inside its own
+        // transaction, so a refusal writes nothing.
+        if !self.chain_is_canonical() {
+            let now_ms = now_ms();
+            self.persistence
+                .put_group_member(PersistedGroupMember::group(
+                    group_id.to_string(),
+                    member_group_id.clone(),
+                    now_ms,
+                ))
+                .await?;
+            if !already_present {
+                if let Some(mut row) =
+                    self.persistence.get_group(group_id).await?
+                {
+                    row.modified_at_ms = now_ms;
+                    self.persistence.put_group(row).await?;
+                }
+            }
+        }
+        let group = self
+            .get(group_id)
+            .await?
+            .ok_or_else(|| GroupError::NotFound(group_id.to_string()))?;
+        if !already_present {
+            self.broadcast(GroupChange::Updated(group.clone()));
+        }
+        Ok(group)
+    }
+
+    /// Remove a group from a group's member groups. Only the
+    /// membership ends: the member group stays, with its own
+    /// members, and a device member whose id equals the group id
+    /// stays in [`Group::members`]. The freed group can then be
+    /// admitted under a different parent.
+    ///
+    /// A blank member id is refused and an unknown parent is
+    /// `NotFound`; neither appends nor writes. A group that is not
+    /// a member is a success that appends nothing and broadcasts
+    /// nothing. A real removal appends one op (or, when no chain is
+    /// bound, calls `delete_member_group`) and broadcasts
+    /// `GroupChange::Updated`.
+    pub async fn remove_member_group(
+        &self,
+        group_id: &str,
+        member_group_id: &str,
+    ) -> Result<Group, GroupError> {
+        let member_group_id = validate_member_id(member_group_id)?;
+        let prior_group = self
+            .get(group_id)
+            .await?
+            .ok_or_else(|| GroupError::NotFound(group_id.to_string()))?;
+        let was_member = match self.witness_runtime.load_full() {
+            Some(runtime) => runtime
+                .current_projection()
+                .groups
+                .get(group_id)
+                .is_some_and(|g| {
+                    g.member_groups.iter().any(|m| m == &member_group_id)
+                }),
+            None => self
+                .persistence
+                .list_group_members(group_id)
+                .await?
+                .iter()
+                .any(|m| {
+                    m.kind == PersistedGroupMemberKind::Group
+                        && m.member_id == member_group_id
+                }),
+        };
+        if !was_member {
+            return Ok(prior_group);
+        }
+        self.chain_append(evo_witness::DomainStateOp::RemoveGroupFromGroup {
+            group_id: group_id.to_string(),
+            member_group_id: member_group_id.clone(),
+        })
+        .await?;
+        // Persistence write-through only when the chain is not
+        // canonical (test fixtures / pre-binding boot window).
+        if !self.chain_is_canonical() {
+            self.persistence
+                .delete_member_group(group_id, &member_group_id)
+                .await?;
+            if let Some(mut row) = self.persistence.get_group(group_id).await? {
+                row.modified_at_ms = now_ms();
+                self.persistence.put_group(row).await?;
+            }
+        }
+        let group = self
+            .get(group_id)
+            .await?
+            .ok_or_else(|| GroupError::NotFound(group_id.to_string()))?;
+        self.broadcast(GroupChange::Updated(group.clone()));
+        Ok(group)
+    }
+
+    /// Move a member group from one parent group to another. The
+    /// member group stays, with its own members, and a device member
+    /// of the source whose id equals the group id stays too. It ends
+    /// up under the destination alone. The delay the source stored for
+    /// it is dropped and the destination reads 0; it is not copied.
+    ///
+    /// The destination is admitted by the rule `add_member_group`
+    /// runs, with the source's membership left out of the one-parent
+    /// check. A blank id, a group on both sides, an unknown group, a
+    /// member group that is not a member of the source, a third
+    /// level, and a member group under some other parent are refused:
+    /// nothing is appended, written or broadcast, and both groups are
+    /// as they were. A success appends one op (or, when no chain is
+    /// bound, moves the membership in one atomic store call, so the
+    /// member group is never between parents) and broadcasts
+    /// `GroupChange::Updated` for the source and then the destination.
+    pub async fn move_member_group(
+        &self,
+        from_group_id: &str,
+        to_group_id: &str,
+        member_group_id: &str,
+    ) -> Result<(Group, Group), GroupError> {
+        let from_group_id = validate_member_id(from_group_id)?;
+        let to_group_id = validate_member_id(to_group_id)?;
+        let member_group_id = validate_member_id(member_group_id)?;
+        match self.witness_runtime.load_full() {
+            Some(runtime) => {
+                runtime.current_projection().check_group_move(
+                    &from_group_id,
+                    &to_group_id,
+                    &member_group_id,
+                )?;
+                self.chain_append(
+                    evo_witness::DomainStateOp::MoveGroupToGroup {
+                        member_group_id: member_group_id.clone(),
+                        from_group_id: from_group_id.clone(),
+                        to_group_id: to_group_id.clone(),
+                    },
+                )
+                .await?;
+            }
+            None => {
+                self.persistence
+                    .move_member_group(
+                        &from_group_id,
+                        &to_group_id,
+                        &member_group_id,
+                        now_ms(),
+                    )
+                    .await?;
+            }
+        }
+        let from = self
+            .get(&from_group_id)
+            .await?
+            .ok_or_else(|| GroupError::NotFound(from_group_id.clone()))?;
+        let to = self
+            .get(&to_group_id)
+            .await?
+            .ok_or_else(|| GroupError::NotFound(to_group_id.clone()))?;
+        self.broadcast(GroupChange::Updated(from.clone()));
+        self.broadcast(GroupChange::Updated(to.clone()));
+        Ok((from, to))
+    }
+
+    /// Set the delay, in milliseconds, of one member of a group, named
+    /// by kind and id: a device and a group that share an id string
+    /// have separate delays. The receiver adds this device's own
+    /// device-kind delay to its render time, and a group-kind delay is
+    /// the parent delay for the devices in that member group, and is
+    /// not added as this device's own delay.
+    ///
+    /// A blank member id is refused. A value outside 0..=2000 is
+    /// `Persistence(Invalid)` and is checked before the member, as the
+    /// persistence stores do. A group or a member of that kind that is
+    /// not there is `Persistence(NotFound)`. Neither appends nor
+    /// writes. Setting the value the member already reads appends
+    /// nothing and broadcasts nothing. A real change appends one op
+    /// (or, when no chain is bound, calls `put_member_delay`) and
+    /// broadcasts `GroupChange::Updated`.
+    pub async fn set_member_delay(
+        &self,
+        group_id: &str,
+        member_kind: evo_witness::GroupMemberKind,
+        member_id: &str,
+        delay_ms: i32,
+    ) -> Result<Group, GroupError> {
+        let member_id = validate_member_id(member_id)?;
+        let (delay, current) = match self.witness_runtime.load_full() {
+            Some(runtime) => {
+                let projection = runtime.current_projection();
+                let delay = projection.check_member_delay(
+                    group_id,
+                    member_kind,
+                    &member_id,
+                    delay_ms,
+                )?;
+                let current = projection
+                    .member_delay(group_id, member_kind, &member_id)
+                    .unwrap_or(0);
+                (delay, current)
+            }
+            None => {
+                let delay = check_member_delay_ms(delay_ms)?;
+                let current = self
+                    .persistence
+                    .member_delay(
+                        group_id,
+                        persisted_kind(member_kind),
+                        &member_id,
+                    )
+                    .await?;
+                (delay, current)
+            }
+        };
+        let changed = delay != current;
+        if changed {
+            self.chain_append(evo_witness::DomainStateOp::SetMemberDelay {
+                group_id: group_id.to_string(),
+                member_kind,
+                member_id: member_id.clone(),
+                delay_ms: delay,
+            })
+            .await?;
+            // Persistence write-through only when the chain is not
+            // canonical (test fixtures / pre-binding boot window).
+            if !self.chain_is_canonical() {
+                self.persistence
+                    .put_member_delay(
+                        group_id,
+                        persisted_kind(member_kind),
+                        &member_id,
+                        delay_ms,
+                    )
+                    .await?;
+                if let Some(mut row) =
+                    self.persistence.get_group(group_id).await?
+                {
+                    row.modified_at_ms = now_ms();
+                    self.persistence.put_group(row).await?;
+                }
+            }
+        }
+        let group = self
+            .get(group_id)
+            .await?
+            .ok_or_else(|| GroupError::NotFound(group_id.to_string()))?;
+        if changed {
             self.broadcast(GroupChange::Updated(group.clone()));
         }
         Ok(group)
@@ -1085,7 +1588,7 @@ impl GroupStore {
             .list_group_members(from_group_id)
             .await?
             .into_iter()
-            .map(|m| m.device_id)
+            .filter_map(PersistedGroupMember::into_device_id)
             .collect();
         if !from_members.iter().any(|d| d == device_id) {
             return Err(GroupError::InvalidMemberId);
@@ -1095,7 +1598,7 @@ impl GroupStore {
             .list_group_members(to_group_id)
             .await?
             .into_iter()
-            .map(|m| m.device_id)
+            .filter_map(PersistedGroupMember::into_device_id)
             .collect();
         if to_members.iter().any(|d| d == device_id) {
             return Err(GroupError::InvalidMemberId);
@@ -1118,11 +1621,11 @@ impl GroupStore {
 
         // Insert to target.
         self.persistence
-            .put_group_member(PersistedGroupMember {
-                group_id: to_group_id.to_string(),
-                device_id: device_id.to_string(),
-                joined_at_ms: now_ms,
-            })
+            .put_group_member(PersistedGroupMember::device(
+                to_group_id.to_string(),
+                device_id.to_string(),
+                now_ms,
+            ))
             .await?;
         to_row.modified_at_ms = now_ms;
 
@@ -1135,7 +1638,7 @@ impl GroupStore {
             .list_group_members(from_group_id)
             .await?
             .into_iter()
-            .map(|m| m.device_id)
+            .filter_map(PersistedGroupMember::into_device_id)
             .collect();
         let source_dissolved = pre_dissolve_members.len() < 2;
 
@@ -1165,7 +1668,7 @@ impl GroupStore {
             .list_group_members(to_group_id)
             .await?
             .into_iter()
-            .map(|m| m.device_id)
+            .filter_map(PersistedGroupMember::into_device_id)
             .collect();
 
         // Emit. One MultiroomMemberMoved + (if source
@@ -1202,6 +1705,8 @@ impl GroupStore {
                 &from_pinned,
                 &None,
             );
+            let (from_member_groups, from_member_delays, from_clock_topology) =
+                self.persisted_group_facts(&from_row.group_id).await?;
             self.broadcast(GroupChange::Updated(Group {
                 group_id: GroupId(from_row.group_id.clone()),
                 display_name: from_row.display_name.clone(),
@@ -1211,12 +1716,17 @@ impl GroupStore {
                 pinned_source_host: from_pinned,
                 leader_ms: from_row.leader_ms,
                 effective_leader: from_effective_leader,
+                member_groups: from_member_groups,
+                clock_topology: from_clock_topology,
+                member_delays: from_member_delays,
             }));
         }
         // Target group always gains the moved device.
         let to_pinned = to_row.pinned_source_host.clone();
         let to_effective_leader =
             resolve_effective_leader(&to_members_after, &to_pinned, &None);
+        let (to_member_groups, to_member_delays, to_clock_topology) =
+            self.persisted_group_facts(&to_row.group_id).await?;
         self.broadcast(GroupChange::Updated(Group {
             group_id: GroupId(to_row.group_id.clone()),
             display_name: to_row.display_name.clone(),
@@ -1226,6 +1736,9 @@ impl GroupStore {
             pinned_source_host: to_pinned,
             leader_ms: to_row.leader_ms,
             effective_leader: to_effective_leader,
+            member_groups: to_member_groups,
+            clock_topology: to_clock_topology,
+            member_delays: to_member_delays,
         }));
 
         Ok(MoveOutcome {
@@ -1916,5 +2429,1261 @@ mod tests {
             .await
             .unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A store over a persistence handle the test can read back, with
+    /// no chain bound: the persistence store runs the admission rule.
+    fn store_over(persistence: &Arc<MemoryPersistenceStore>) -> GroupStore {
+        let happenings = Arc::new(HappeningBus::with_capacity(64));
+        GroupStore::new(
+            Arc::clone(persistence) as Arc<dyn PersistenceStore>,
+            happenings,
+        )
+    }
+
+    /// A store bound to a canonical in-memory chain, past genesis.
+    async fn canonical_store() -> (
+        GroupStore,
+        Arc<crate::domain_witness::runtime::DomainWitnessRuntime>,
+    ) {
+        use crate::domain_witness::chain::{
+            DomainChain, DomainChainPersistence,
+        };
+        use rand_core::{OsRng, RngCore};
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        let runtime = Arc::new(
+            crate::domain_witness::runtime::DomainWitnessRuntime::new(
+                Arc::new(DomainChain::new(DomainChainPersistence::Memory)),
+                ed25519_dalek::SigningKey::from_bytes(&secret),
+                "founder".into(),
+            ),
+        );
+        runtime
+            .bootstrap_genesis("Founder".into(), Vec::new())
+            .await
+            .unwrap();
+        let s = store();
+        s.set_witness_runtime(Arc::clone(&runtime));
+        (s, runtime)
+    }
+
+    async fn group_rows(
+        persistence: &MemoryPersistenceStore,
+        ids: &[&str],
+    ) -> Vec<(String, PersistedGroupMemberKind, String)> {
+        let mut out = Vec::new();
+        for id in ids {
+            for m in persistence.list_group_members(id).await.unwrap() {
+                out.push((m.group_id, m.kind, m.member_id));
+            }
+        }
+        out.sort_by_key(|(g, k, m)| (g.clone(), format!("{k:?}"), m.clone()));
+        out
+    }
+
+    #[tokio::test]
+    async fn add_member_group_records_a_group_not_a_device() {
+        let persistence = Arc::new(MemoryPersistenceStore::default());
+        let s = store_over(&persistence);
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let after = s
+            .add_member_group(master.group_id.as_str(), sub.group_id.as_str())
+            .await
+            .unwrap();
+        // The device list stays devices.
+        assert_eq!(after.members, vec!["dev-a"]);
+        let read = s.get(master.group_id.as_str()).await.unwrap().unwrap();
+        assert_eq!(read.members, vec!["dev-a"]);
+        assert!(read.modified_at_ms >= master.modified_at_ms);
+        let rows = group_rows(&persistence, &[master.group_id.as_str()]).await;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    master.group_id.0.clone(),
+                    PersistedGroupMemberKind::Device,
+                    "dev-a".to_string()
+                ),
+                (
+                    master.group_id.0.clone(),
+                    PersistedGroupMemberKind::Group,
+                    sub.group_id.0.clone()
+                ),
+            ]
+        );
+        // The same parent again is a no-op.
+        s.add_member_group(master.group_id.as_str(), sub.group_id.as_str())
+            .await
+            .unwrap();
+        assert_eq!(
+            group_rows(&persistence, &[master.group_id.as_str()])
+                .await
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn add_member_group_refusals_write_nothing_when_no_chain_is_bound() {
+        let persistence = Arc::new(MemoryPersistenceStore::default());
+        let s = store_over(&persistence);
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let free = s.create("Free", &["dev-c".into()]).await.unwrap();
+        let second = s.create("Second", &["dev-d".into()]).await.unwrap();
+        let (m, sb, f, sc) = (
+            master.group_id.as_str(),
+            sub.group_id.as_str(),
+            free.group_id.as_str(),
+            second.group_id.as_str(),
+        );
+        s.add_member_group(m, sb).await.unwrap();
+        let ids = [m, sb, f, sc];
+        let before = group_rows(&persistence, &ids).await;
+        let modified_before: Vec<u64> = {
+            let mut v = Vec::new();
+            for id in ids {
+                v.push(s.get(id).await.unwrap().unwrap().modified_at_ms);
+            }
+            v
+        };
+        let cases: Vec<(&str, &str, &str)> = vec![
+            ("self", f, f),
+            ("unknown parent", "ghost", f),
+            ("unknown member", f, "ghost"),
+            ("third level: parent is a member", sb, f),
+            ("third level: member holds a group", f, m),
+            ("second parent", sc, sb),
+        ];
+        for (name, parent, child) in cases {
+            let err = s.add_member_group(parent, child).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    GroupError::Persistence(
+                        PersistenceError::Invalid(_)
+                            | PersistenceError::NotFound(_)
+                    )
+                ),
+                "{name}: {err:?}"
+            );
+        }
+        assert_eq!(group_rows(&persistence, &ids).await, before);
+        let mut modified_after = Vec::new();
+        for id in ids {
+            modified_after
+                .push(s.get(id).await.unwrap().unwrap().modified_at_ms);
+        }
+        assert_eq!(modified_after, modified_before);
+        assert!(persistence
+            .list_group_members("ghost")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_member_group_refuses_a_blank_member_id() {
+        let s = store();
+        let g = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let err = s
+            .add_member_group(g.group_id.as_str(), "   ")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GroupError::InvalidMemberId));
+    }
+
+    #[tokio::test]
+    async fn add_member_group_appends_one_op_on_the_chain() {
+        let (s, runtime) = canonical_store().await;
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        let len = runtime.chain_length();
+        let after = s.add_member_group(m, sb).await.unwrap();
+        assert_eq!(runtime.chain_length(), len + 1);
+        assert_eq!(after.members, vec!["dev-a"]);
+        let projection = runtime.current_projection();
+        let row = projection.groups.get(m).unwrap();
+        assert_eq!(row.member_groups, vec![sb.to_string()]);
+        assert_eq!(row.members, vec!["dev-a".to_string()]);
+        let last = runtime.snapshot_chain().pop().unwrap();
+        assert_eq!(last.op.kind(), "add_group_to_group");
+
+        // The same parent again appends nothing.
+        s.add_member_group(m, sb).await.unwrap();
+        assert_eq!(runtime.chain_length(), len + 1);
+    }
+
+    #[tokio::test]
+    async fn add_member_group_refusals_append_nothing_on_the_chain() {
+        let (s, runtime) = canonical_store().await;
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let free = s.create("Free", &["dev-c".into()]).await.unwrap();
+        let second = s.create("Second", &["dev-d".into()]).await.unwrap();
+        let (m, sb, f, sc) = (
+            master.group_id.as_str(),
+            sub.group_id.as_str(),
+            free.group_id.as_str(),
+            second.group_id.as_str(),
+        );
+        s.add_member_group(m, sb).await.unwrap();
+        let len = runtime.chain_length();
+        let groups_before = runtime.current_projection().groups.clone();
+        let cases: Vec<(&str, &str, &str)> = vec![
+            ("self", f, f),
+            ("unknown parent", "ghost", f),
+            ("unknown member", f, "ghost"),
+            ("third level: parent is a member", sb, f),
+            ("third level: member holds a group", f, m),
+            ("second parent", sc, sb),
+        ];
+        for (name, parent, child) in cases {
+            let err = s.add_member_group(parent, child).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    GroupError::Persistence(
+                        PersistenceError::Invalid(_)
+                            | PersistenceError::NotFound(_)
+                    )
+                ),
+                "{name}: {err:?}"
+            );
+            assert_eq!(runtime.chain_length(), len, "{name} appended");
+        }
+        assert_eq!(runtime.current_projection().groups, groups_before);
+        // The first parent stays.
+        let projection = runtime.current_projection();
+        assert_eq!(
+            projection.groups.get(m).unwrap().member_groups,
+            vec![sb.to_string()]
+        );
+        assert!(projection.groups.get(sc).unwrap().member_groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_member_group_replays_to_the_same_member_groups() {
+        let (s, runtime) = canonical_store().await;
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let sub2 = s.create("Sub 2", &["dev-c".into()]).await.unwrap();
+        let (m, sb, sb2) = (
+            master.group_id.as_str(),
+            sub.group_id.as_str(),
+            sub2.group_id.as_str(),
+        );
+        s.add_member_group(m, sb).await.unwrap();
+        s.add_member_group(m, sb2).await.unwrap();
+        let live = runtime.current_projection();
+        // A second projection built from the chain alone.
+        let replayed =
+            crate::domain_witness::projection::DomainStateView::project_chain(
+                &runtime.snapshot_chain(),
+            );
+        assert_eq!(replayed.groups, live.groups);
+        let row = replayed.groups.get(m).unwrap();
+        assert_eq!(row.member_groups, vec![sb.to_string(), sb2.to_string()]);
+        assert_eq!(row.members, vec!["dev-a".to_string()]);
+        // A group id is never a device member anywhere.
+        for g in replayed.groups.values() {
+            assert!(!g.members.iter().any(|d| d == sb || d == sb2));
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_group_drops_it_from_member_groups_on_the_chain() {
+        let (s, runtime) = canonical_store().await;
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        s.add_member_group(m, sb).await.unwrap();
+        assert!(s.delete(sb).await.unwrap());
+        let projection = runtime.current_projection();
+        assert!(projection.groups.get(m).unwrap().member_groups.is_empty());
+        assert!(!projection.groups.contains_key(sb));
+    }
+
+    #[tokio::test]
+    async fn remove_member_group_ends_only_the_membership_without_a_chain() {
+        let persistence = Arc::new(MemoryPersistenceStore::default());
+        let s = store_over(&persistence);
+        // The parent also holds a device whose id equals the child
+        // group's id; the child group's id is learned after create, so
+        // the device is added by id afterwards.
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s
+            .create("Sub", &["dev-b".into(), "dev-c".into()])
+            .await
+            .unwrap();
+        let other = s.create("Other", &["dev-d".into()]).await.unwrap();
+        let (m, sb, o) = (
+            master.group_id.as_str(),
+            sub.group_id.as_str(),
+            other.group_id.as_str(),
+        );
+        s.add_member(m, sb).await.unwrap();
+        s.add_member_group(m, sb).await.unwrap();
+        let mut rx = s.subscribe();
+        let after = s.remove_member_group(m, sb).await.unwrap();
+        // The persistence read lists members in key order.
+        let mut members = after.members.clone();
+        members.sort();
+        let mut want = vec!["dev-a".to_string(), sb.to_string()];
+        want.sort();
+        assert_eq!(members, want);
+        assert!(matches!(rx.try_recv(), Ok(GroupChange::Updated(_))));
+        let rows = group_rows(&persistence, &[m]).await;
+        assert!(rows
+            .iter()
+            .all(|(_, k, _)| { *k == PersistedGroupMemberKind::Device }));
+        assert!(rows.iter().any(|(_, _, id)| id == sb));
+        // The child group stays with its devices.
+        let child = s.get(sb).await.unwrap().unwrap();
+        assert_eq!(child.members, vec!["dev-b", "dev-c"]);
+        // The old parent no longer blocks a new one.
+        s.add_member_group(o, sb).await.unwrap();
+        assert_eq!(
+            group_rows(&persistence, &[o]).await.len(),
+            2,
+            "device row plus the new group member"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_member_group_noops_and_refusals_without_a_chain() {
+        let persistence = Arc::new(MemoryPersistenceStore::default());
+        let s = store_over(&persistence);
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        s.add_member_group(m, sb).await.unwrap();
+        let before = group_rows(&persistence, &[m, sb]).await;
+        let mut rx = s.subscribe();
+        // Absent member: a success and a no-op.
+        s.remove_member_group(sb, m).await.unwrap();
+        s.remove_member_group(m, "ghost").await.unwrap();
+        assert!(rx.try_recv().is_err());
+        // Unknown parent and blank member id refuse.
+        assert!(matches!(
+            s.remove_member_group("ghost", sb).await.unwrap_err(),
+            GroupError::NotFound(_)
+        ));
+        assert!(matches!(
+            s.remove_member_group(m, "  ").await.unwrap_err(),
+            GroupError::InvalidMemberId
+        ));
+        assert_eq!(group_rows(&persistence, &[m, sb]).await, before);
+        // Removing twice: the second is a no-op.
+        s.remove_member_group(m, sb).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(GroupChange::Updated(_))));
+        s.remove_member_group(m, sb).await.unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn remove_member_group_appends_one_op_on_the_chain() {
+        let (s, runtime) = canonical_store().await;
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let other = s.create("Other", &["dev-c".into()]).await.unwrap();
+        let (m, sb, o) = (
+            master.group_id.as_str(),
+            sub.group_id.as_str(),
+            other.group_id.as_str(),
+        );
+        s.add_member(m, sb).await.unwrap();
+        s.add_member_group(m, sb).await.unwrap();
+        let len = runtime.chain_length();
+        let mut rx = s.subscribe();
+        let after = s.remove_member_group(m, sb).await.unwrap();
+        assert_eq!(runtime.chain_length(), len + 1);
+        assert_eq!(
+            runtime.snapshot_chain().pop().unwrap().op.kind(),
+            "remove_group_from_group"
+        );
+        assert_eq!(after.members, vec!["dev-a", sb]);
+        assert!(matches!(rx.try_recv(), Ok(GroupChange::Updated(_))));
+        let projection = runtime.current_projection();
+        assert!(projection.groups.get(m).unwrap().member_groups.is_empty());
+        assert_eq!(
+            projection.groups.get(sb).unwrap().members,
+            vec!["dev-b".to_string()]
+        );
+        // Absent, unknown and blank append nothing and broadcast nothing.
+        s.remove_member_group(m, sb).await.unwrap();
+        s.remove_member_group(m, "ghost").await.unwrap();
+        assert!(s.remove_member_group("ghost", sb).await.is_err());
+        assert!(s.remove_member_group(m, " ").await.is_err());
+        assert_eq!(runtime.chain_length(), len + 1);
+        assert!(rx.try_recv().is_err());
+        // The old parent no longer blocks a new one.
+        s.add_member_group(o, sb).await.unwrap();
+        assert_eq!(
+            runtime
+                .current_projection()
+                .groups
+                .get(o)
+                .unwrap()
+                .member_groups,
+            vec![sb.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_member_group_replays_to_the_same_projection() {
+        let (s, runtime) = canonical_store().await;
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let sub2 = s.create("Sub 2", &["dev-c".into()]).await.unwrap();
+        let (m, sb, sb2) = (
+            master.group_id.as_str(),
+            sub.group_id.as_str(),
+            sub2.group_id.as_str(),
+        );
+        s.add_member_group(m, sb).await.unwrap();
+        s.add_member_group(m, sb2).await.unwrap();
+        s.remove_member_group(m, sb).await.unwrap();
+        let live = runtime.current_projection();
+        let replayed =
+            crate::domain_witness::projection::DomainStateView::project_chain(
+                &runtime.snapshot_chain(),
+            );
+        assert_eq!(replayed.groups, live.groups);
+        let row = replayed.groups.get(m).unwrap();
+        assert_eq!(row.member_groups, vec![sb2.to_string()]);
+        assert_eq!(row.members, vec!["dev-a".to_string()]);
+        assert!(replayed.groups.contains_key(sb));
+    }
+
+    fn devices(range: std::ops::Range<u32>) -> Vec<String> {
+        range.map(|i| format!("d{i:02}")).collect()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    /// Read a group both ways a client does: by id and from the list.
+    async fn read_both(s: &GroupStore, id: &str) -> Group {
+        let one = s.get(id).await.unwrap().unwrap();
+        let listed = s
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.group_id.as_str() == id)
+            .unwrap();
+        assert_eq!(one.members, listed.members);
+        assert_eq!(one.member_groups, listed.member_groups);
+        assert_eq!(one.clock_topology, listed.clock_topology);
+        assert_eq!(one.member_delays, listed.member_delays);
+        one
+    }
+
+    /// The group record names its member groups and its clock shape,
+    /// and `members` stays device ids. Runs once with a chain bound
+    /// and once without.
+    async fn group_read_contract(s: &GroupStore) {
+        let master = s.create("Master", &devices(0..10)).await.unwrap();
+        let sub1 = s.create("Sub 1", &devices(10..20)).await.unwrap();
+        let sub2 = s.create("Sub 2", &devices(20..30)).await.unwrap();
+        let (m, a, b) = (
+            master.group_id.as_str(),
+            sub1.group_id.as_str(),
+            sub2.group_id.as_str(),
+        );
+        // A group with no member groups still reports both fields.
+        let before = read_both(s, m).await;
+        assert!(before.member_groups.is_empty());
+        assert_eq!(before.clock_topology, GroupClockTopology::FlatFanout);
+
+        s.add_member_group(m, a).await.unwrap();
+        s.add_member_group(m, b).await.unwrap();
+        let g = read_both(s, m).await;
+        assert_eq!(
+            sorted(g.member_groups.clone()),
+            sorted(vec![a.into(), b.into()])
+        );
+        // `members` is still the ten devices, and no group id is in it.
+        assert_eq!(sorted(g.members.clone()), devices(0..10));
+        assert!(!g.members.iter().any(|d| d == a || d == b));
+        // 10 + 10 + 10 distinct devices is thirty: flat.
+        assert_eq!(g.clock_topology, GroupClockTopology::FlatFanout);
+        // A member group's own record is unchanged by being nested.
+        let child = read_both(s, a).await;
+        assert!(child.member_groups.is_empty());
+        assert_eq!(sorted(child.members.clone()), devices(10..20));
+        assert_eq!(child.clock_topology, GroupClockTopology::FlatFanout);
+
+        // The thirty-first device, in a member group, tips the parent
+        // and no one else.
+        s.add_member(b, "d30").await.unwrap();
+        assert_eq!(
+            read_both(s, m).await.clock_topology,
+            GroupClockTopology::TwoHop
+        );
+        assert_eq!(
+            read_both(s, b).await.clock_topology,
+            GroupClockTopology::FlatFanout
+        );
+        s.remove_member(b, "d30").await.unwrap();
+        assert_eq!(
+            read_both(s, m).await.clock_topology,
+            GroupClockTopology::FlatFanout
+        );
+
+        // A device whose id equals the member group's id is a device:
+        // it stays in `members`, the group id is also in
+        // `member_groups`, and it counts as the thirty-first device.
+        s.add_member(m, a).await.unwrap();
+        let g = read_both(s, m).await;
+        assert!(g.members.iter().any(|d| d == a));
+        assert!(g.member_groups.iter().any(|d| d == a));
+        assert_eq!(g.clock_topology, GroupClockTopology::TwoHop);
+        s.remove_member(m, a).await.unwrap();
+        assert_eq!(
+            read_both(s, m).await.clock_topology,
+            GroupClockTopology::FlatFanout
+        );
+
+        // Releasing a member group drops it from the record and from
+        // the count.
+        s.remove_member_group(m, a).await.unwrap();
+        let g = read_both(s, m).await;
+        assert_eq!(g.member_groups, vec![b.to_string()]);
+        assert_eq!(sorted(g.members.clone()), devices(0..10));
+        assert_eq!(g.clock_topology, GroupClockTopology::FlatFanout);
+
+        // The boundary on a group's own devices: thirty is flat,
+        // thirty-one is two-hop.
+        let big = s.create("Big", &devices(100..130)).await.unwrap();
+        let big_id = big.group_id.as_str();
+        assert_eq!(big.clock_topology, GroupClockTopology::FlatFanout);
+        assert_eq!(
+            read_both(s, big_id).await.clock_topology,
+            GroupClockTopology::FlatFanout
+        );
+        s.add_member(big_id, "d130").await.unwrap();
+        assert_eq!(
+            read_both(s, big_id).await.clock_topology,
+            GroupClockTopology::TwoHop
+        );
+    }
+
+    #[tokio::test]
+    async fn group_read_names_member_groups_and_clock_shape_without_a_chain() {
+        group_read_contract(&store()).await;
+    }
+
+    #[tokio::test]
+    async fn group_read_names_member_groups_and_clock_shape_on_the_chain() {
+        let (s, _runtime) = canonical_store().await;
+        group_read_contract(&s).await;
+    }
+
+    /// A device named in a group and in its member group counts once.
+    #[tokio::test]
+    async fn clock_shape_counts_a_shared_device_once() {
+        for canonical in [false, true] {
+            let (s, _rt) = if canonical {
+                let (st, rt) = canonical_store().await;
+                (st, Some(rt))
+            } else {
+                (store(), None)
+            };
+            let master = s.create("Master", &devices(0..30)).await.unwrap();
+            let sub = s.create("Sub", &devices(0..5)).await.unwrap();
+            s.add_member_group(master.group_id.as_str(), sub.group_id.as_str())
+                .await
+                .unwrap();
+            let g = read_both(&s, master.group_id.as_str()).await;
+            assert_eq!(
+                g.clock_topology,
+                GroupClockTopology::FlatFanout,
+                "canonical={canonical}"
+            );
+        }
+    }
+
+    /// Both fields are always on the wire, with the pinned spellings.
+    #[tokio::test]
+    async fn group_record_always_serializes_both_fields() {
+        let s = store();
+        let g = s.create("Solo", &["dev-a".into()]).await.unwrap();
+        let json = serde_json::to_value(&g).unwrap();
+        assert_eq!(json["member_groups"], serde_json::json!([]));
+        assert_eq!(json["clock_topology"], serde_json::json!("flat_fanout"));
+        assert_eq!(json["members"], serde_json::json!(["dev-a"]));
+        let big = s.create("Big", &devices(0..31)).await.unwrap();
+        let json = serde_json::to_value(&big).unwrap();
+        assert_eq!(json["clock_topology"], serde_json::json!("two_hop"));
+        // A record from an older steward, without the fields, still
+        // reads: no member groups, flat fanout.
+        let mut old = serde_json::to_value(&g).unwrap();
+        old.as_object_mut().unwrap().remove("member_groups");
+        old.as_object_mut().unwrap().remove("clock_topology");
+        let back: Group = serde_json::from_value(old).unwrap();
+        assert!(back.member_groups.is_empty());
+        assert_eq!(back.clock_topology, GroupClockTopology::FlatFanout);
+    }
+
+    fn delay_entry(
+        g: &Group,
+        kind: evo_witness::GroupMemberKind,
+        id: &str,
+    ) -> u32 {
+        g.member_delays
+            .iter()
+            .find(|e| e.kind == kind && e.member_id == id)
+            .map(|e| e.delay_ms)
+            .unwrap_or_else(|| panic!("no {kind:?} entry for {id}"))
+    }
+
+    /// The record has one entry per current member: devices in `members`
+    /// order, then groups in `member_groups` order.
+    fn assert_delay_entries_match_members(g: &Group) {
+        use evo_witness::GroupMemberKind;
+        let want: Vec<(GroupMemberKind, String)> = g
+            .members
+            .iter()
+            .map(|m| (GroupMemberKind::Device, m.clone()))
+            .chain(
+                g.member_groups
+                    .iter()
+                    .map(|m| (GroupMemberKind::Group, m.clone())),
+            )
+            .collect();
+        let got: Vec<(GroupMemberKind, String)> = g
+            .member_delays
+            .iter()
+            .map(|e| (e.kind, e.member_id.clone()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// The five places that describe `set_member_delay` say what
+    /// applies the stored delay: the receiver, for this device's own
+    /// device-kind entry. None of them says that nothing does.
+    #[test]
+    fn delay_docs_say_the_receiver_applies_this_devices_own_delay() {
+        let files: [(&str, &str); 5] = [
+            (
+                "docs/engineering/MULTIROOM.md",
+                include_str!("../../../docs/engineering/MULTIROOM.md"),
+            ),
+            ("groups.rs", include_str!("groups.rs")),
+            ("server.rs", include_str!("server.rs")),
+            ("persistence.rs", include_str!("persistence.rs")),
+            (
+                "domain_witness.rs",
+                include_str!("../../evo-witness/src/domain_witness.rs"),
+            ),
+        ];
+        for (name, text) in files {
+            // Comment markers and line breaks are not part of the
+            // sentence: read each file as running prose.
+            let flat = text
+                .lines()
+                .map(|l| {
+                    l.trim_start()
+                        .trim_start_matches("///")
+                        .trim_start_matches("//!")
+                        .trim_start_matches("//")
+                        .trim()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            // The phrases are built from parts so this test's own
+            // source does not satisfy, or trip, the check on this file.
+            let old = ["nothing", "applies"].join(" ");
+            let new =
+                ["this", "device's", "own", "device-kind", "delay"].join(" ");
+            assert!(
+                !flat.contains(&old),
+                "{name} still says the stored delay is not applied"
+            );
+            assert!(
+                flat.contains(&new),
+                "{name} does not name the delay the receiver applies"
+            );
+        }
+    }
+
+    /// Each of the seven sentences that describe the stored delay
+    /// says what the receiver adds and what a group-kind delay is:
+    /// the parent delay for the devices in that member group, not
+    /// this device's own. Wrapped comment lines are read as one
+    /// sentence.
+    #[test]
+    fn delay_docs_say_a_group_delay_is_the_parent_delay() {
+        // (file, number of sentences that describe the stored delay)
+        let files: [(&str, &str, usize); 5] = [
+            (
+                "docs/engineering/MULTIROOM.md",
+                include_str!("../../../docs/engineering/MULTIROOM.md"),
+                1,
+            ),
+            ("groups.rs", include_str!("groups.rs"), 2),
+            ("server.rs", include_str!("server.rs"), 1),
+            ("persistence.rs", include_str!("persistence.rs"), 2),
+            (
+                "domain_witness.rs",
+                include_str!("../../evo-witness/src/domain_witness.rs"),
+                1,
+            ),
+        ];
+        // Built from parts so this test's own source cannot satisfy,
+        // or trip, the check on this file.
+        let own = ["this", "device's", "own", "device-kind", "delay"].join(" ");
+        let stale = ["not", "applied", "on", "this", "device"].join(" ");
+        let parent = [
+            "the", "parent", "delay", "for", "the", "devices", "in", "that",
+            "member", "group",
+        ]
+        .join(" ");
+        let not_own = [
+            "is", "not", "added", "as", "this", "device's", "own", "delay",
+        ]
+        .join(" ");
+        for (name, text, sites) in files {
+            let flat = text
+                .lines()
+                .map(|l| {
+                    l.trim_start()
+                        .trim_start_matches("///")
+                        .trim_start_matches("//!")
+                        .trim_start_matches("//")
+                        .trim()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            assert!(!flat.contains(&stale), "{name} still says {stale}");
+            let found: Vec<usize> =
+                flat.match_indices(&own).map(|(i, _)| i).collect();
+            assert_eq!(
+                found.len(),
+                sites,
+                "{name} should name the receiver's delay in {sites} places"
+            );
+            for at in found {
+                let rest = &flat[at..];
+                let sentence = &rest[..rest.find(". ").unwrap_or(rest.len())];
+                assert!(
+                    sentence.contains(&parent),
+                    "{name}: a sentence lacks the parent-delay clause"
+                );
+                assert!(
+                    sentence.contains(&not_own),
+                    "{name}: a sentence lacks the not-own clause"
+                );
+            }
+        }
+    }
+
+    // ---- moving a member group between parents ----
+
+    struct MoveFixture {
+        old: String,
+        new: String,
+        kid: String,
+        third: String,
+        lone: String,
+        deep: String,
+        under: String,
+    }
+
+    /// `old` holds the child `kid` (delay 300) and a device that shares
+    /// the child's id (delay 50). `new`, `third` and `lone` hold no
+    /// group. `deep` holds `under`.
+    async fn move_fixture(s: &GroupStore) -> MoveFixture {
+        use evo_witness::GroupMemberKind::{Device, Group as GroupKind};
+        let mut ids = Vec::new();
+        for (name, dev) in [
+            ("Old", "dev-a"),
+            ("New", "dev-b"),
+            ("Kid", "dev-c"),
+            ("Third", "dev-e"),
+            ("Lone", "dev-f"),
+            ("Deep", "dev-g"),
+            ("Under", "dev-h"),
+        ] {
+            let g =
+                s.create(name, &[dev.into(), "dev-x".into()]).await.unwrap();
+            ids.push(g.group_id.as_str().to_string());
+        }
+        let f = MoveFixture {
+            old: ids[0].clone(),
+            new: ids[1].clone(),
+            kid: ids[2].clone(),
+            third: ids[3].clone(),
+            lone: ids[4].clone(),
+            deep: ids[5].clone(),
+            under: ids[6].clone(),
+        };
+        s.add_member(&f.old, &f.kid).await.unwrap();
+        s.add_member_group(&f.old, &f.kid).await.unwrap();
+        s.add_member_group(&f.deep, &f.under).await.unwrap();
+        s.set_member_delay(&f.old, GroupKind, &f.kid, 300)
+            .await
+            .unwrap();
+        s.set_member_delay(&f.old, Device, &f.kid, 50)
+            .await
+            .unwrap();
+        f
+    }
+
+    fn move_refusals(
+        f: &MoveFixture,
+    ) -> Vec<(&'static str, String, String, String)> {
+        let (o, n, k) = (f.old.clone(), f.new.clone(), f.kid.clone());
+        vec![
+            ("same group on both sides", o.clone(), o.clone(), k.clone()),
+            ("unknown source", "ghost".into(), n.clone(), k.clone()),
+            ("unknown destination", o.clone(), "ghost".into(), k.clone()),
+            ("unknown child", o.clone(), n.clone(), "ghost".into()),
+            (
+                "child not in the source",
+                n.clone(),
+                f.third.clone(),
+                k.clone(),
+            ),
+            ("child in no group", o.clone(), n.clone(), f.lone.clone()),
+            (
+                "group is not its own member",
+                o.clone(),
+                k.clone(),
+                k.clone(),
+            ),
+            (
+                "destination is a member of a group",
+                o.clone(),
+                f.under.clone(),
+                k.clone(),
+            ),
+            ("child holds a group", o.clone(), n.clone(), f.deep.clone()),
+            ("blank source", " ".into(), n.clone(), k.clone()),
+            ("blank destination", o.clone(), "".into(), k.clone()),
+            ("blank child", o, n, "  ".into()),
+        ]
+    }
+
+    /// Run with a chain bound and with none.
+    async fn move_member_group_contract(s: &GroupStore) {
+        use evo_witness::GroupMemberKind::{Device, Group as GroupKind};
+        let f = move_fixture(s).await;
+        let mut rx = s.subscribe();
+
+        // Every refusal leaves every group as it was and says nothing.
+        let before = s.list().await.unwrap();
+        for (name, from, to, child) in move_refusals(&f) {
+            let err = s
+                .move_member_group(&from, &to, &child)
+                .await
+                .expect_err(name);
+            let kind_ok = if name.starts_with("blank") {
+                matches!(err, GroupError::InvalidMemberId)
+            } else if name.starts_with("unknown") {
+                matches!(
+                    err,
+                    GroupError::Persistence(PersistenceError::NotFound(_))
+                )
+            } else {
+                matches!(
+                    err,
+                    GroupError::Persistence(PersistenceError::Invalid(_))
+                )
+            };
+            assert!(kind_ok, "{name}: {err:?}");
+            assert!(rx.try_recv().is_err(), "{name} broadcast");
+        }
+        assert_eq!(s.list().await.unwrap(), before);
+
+        // The move.
+        let (from, to) =
+            s.move_member_group(&f.old, &f.new, &f.kid).await.unwrap();
+        assert_eq!(from.group_id.as_str(), f.old);
+        assert_eq!(to.group_id.as_str(), f.new);
+        // On the destination, and only there.
+        assert_eq!(to.member_groups, vec![f.kid.clone()]);
+        assert!(from.member_groups.is_empty());
+        let mut holders = 0;
+        for g in s.list().await.unwrap() {
+            if g.member_groups.contains(&f.kid) {
+                holders += 1;
+            }
+        }
+        assert_eq!(holders, 1, "the child is under one parent");
+        // The child stays with its devices, the device that shares its id
+        // stays on the source with its own delay.
+        let kid = read_both(s, &f.kid).await;
+        assert_eq!(kid.members, vec!["dev-c", "dev-x"]);
+        let old = read_both(s, &f.old).await;
+        assert!(old.members.contains(&f.kid));
+        assert_eq!(delay_entry(&old, Device, &f.kid), 50);
+        // The source's group delay is gone and the destination reads 0.
+        assert!(old
+            .member_delays
+            .iter()
+            .all(|e| e.kind != GroupKind || e.member_id != f.kid));
+        let new = read_both(s, &f.new).await;
+        assert_eq!(delay_entry(&new, GroupKind, &f.kid), 0);
+        // One Updated for each parent, source first, and nothing more.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GroupChange::Updated(g)) if g.group_id.as_str() == f.old
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GroupChange::Updated(g)) if g.group_id.as_str() == f.new
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // It is no longer under the source, and it can go back.
+        assert!(s.move_member_group(&f.old, &f.new, &f.kid).await.is_err());
+        assert!(rx.try_recv().is_err());
+        s.move_member_group(&f.new, &f.old, &f.kid).await.unwrap();
+        let old = read_both(s, &f.old).await;
+        assert_eq!(old.member_groups, vec![f.kid.clone()]);
+        assert_eq!(delay_entry(&old, GroupKind, &f.kid), 0);
+    }
+
+    #[tokio::test]
+    async fn move_member_group_without_a_chain() {
+        move_member_group_contract(&store()).await;
+    }
+
+    #[tokio::test]
+    async fn move_member_group_on_the_chain() {
+        let (s, _runtime) = canonical_store().await;
+        move_member_group_contract(&s).await;
+    }
+
+    #[tokio::test]
+    async fn move_member_group_without_a_chain_writes_the_rows_of_both_parents()
+    {
+        use crate::persistence::PersistedGroupMemberKind::Group as PGroup;
+        let persistence = Arc::new(MemoryPersistenceStore::default());
+        let s = store_over(&persistence);
+        let f = move_fixture(&s).await;
+        let ids = [f.old.as_str(), f.new.as_str(), f.kid.as_str()];
+        s.move_member_group(&f.old, &f.new, &f.kid).await.unwrap();
+        let rows = group_rows(&persistence, &ids).await;
+        let kid_rows: Vec<_> = rows
+            .iter()
+            .filter(|(_, k, m)| *k == PGroup && m == &f.kid)
+            .collect();
+        assert_eq!(kid_rows.len(), 1, "{rows:?}");
+        assert_eq!(kid_rows[0].0, f.new);
+    }
+
+    #[tokio::test]
+    async fn move_member_group_appends_exactly_one_op_on_the_chain() {
+        let (s, runtime) = canonical_store().await;
+        let f = move_fixture(&s).await;
+        let len = runtime.chain_length();
+        let groups_before = runtime.current_projection().groups.clone();
+        // Refusals append nothing.
+        for (name, from, to, child) in move_refusals(&f) {
+            assert!(
+                s.move_member_group(&from, &to, &child).await.is_err(),
+                "{name}"
+            );
+            assert_eq!(runtime.chain_length(), len, "{name} appended");
+        }
+        assert_eq!(runtime.current_projection().groups, groups_before);
+        // A success appends one op, and it is the move.
+        s.move_member_group(&f.old, &f.new, &f.kid).await.unwrap();
+        assert_eq!(runtime.chain_length(), len + 1);
+        let last = runtime.snapshot_chain().pop().unwrap();
+        assert_eq!(last.op.kind(), "move_group_to_group");
+        assert_eq!(
+            last.op,
+            evo_witness::DomainStateOp::MoveGroupToGroup {
+                member_group_id: f.kid.clone(),
+                from_group_id: f.old.clone(),
+                to_group_id: f.new.clone(),
+            }
+        );
+        // Replay lands on what the store holds.
+        let live = runtime.current_projection();
+        let replayed =
+            crate::domain_witness::projection::DomainStateView::project_chain(
+                &runtime.snapshot_chain(),
+            );
+        assert_eq!(replayed.groups, live.groups);
+        assert_eq!(
+            replayed.groups.get(&f.new).unwrap().member_groups,
+            vec![f.kid.clone()]
+        );
+    }
+
+    /// A move another steward appended reaches subscribers here as one
+    /// `Updated` for each parent, source first.
+    #[tokio::test]
+    async fn a_move_from_the_chain_updates_both_parents() {
+        let (s, runtime) = canonical_store().await;
+        let f = move_fixture(&s).await;
+        s.move_member_group(&f.old, &f.new, &f.kid).await.unwrap();
+        let witness = runtime.snapshot_chain().pop().unwrap();
+        assert_eq!(witness.op.kind(), "move_group_to_group");
+        let mut rx = s.subscribe();
+        s.notify_from_chain_witness(&witness, true);
+        assert!(rx.try_recv().is_err(), "a local gesture already broadcast");
+        s.notify_from_chain_witness(&witness, false);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GroupChange::Updated(g)) if g.group_id.as_str() == f.old
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GroupChange::Updated(g)) if g.group_id.as_str() == f.new
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The design note names the op and says a chain that carries it is
+    /// not readable by a steward that predates it.
+    #[test]
+    fn the_design_note_names_the_group_move_and_the_old_steward() {
+        let text = include_str!("../../../docs/engineering/MULTIROOM.md");
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("`move_group_to_group` (`member_group_id`, `from_group_id`, `to_group_id`)"));
+        assert!(flat.contains("changes both groups or neither"));
+        assert!(flat.contains(
+            "A chain that carries any group-member op is not readable by a steward that predates it."
+        ));
+    }
+
+    /// A child that is a group is not a device: the device move refuses
+    /// a group id and changes nothing.
+    #[tokio::test]
+    async fn move_member_refuses_a_group_id() {
+        let persistence = Arc::new(MemoryPersistenceStore::default());
+        let s = store_over(&persistence);
+        let old = s
+            .create("Old", &["dev-a".into(), "dev-b".into()])
+            .await
+            .unwrap();
+        let new = s.create("New", &["dev-c".into()]).await.unwrap();
+        let kid = s.create("Kid", &["dev-d".into()]).await.unwrap();
+        let (o, n, k) = (
+            old.group_id.as_str(),
+            new.group_id.as_str(),
+            kid.group_id.as_str(),
+        );
+        s.add_member_group(o, k).await.unwrap();
+        let ids = [o, n, k];
+        let before = group_rows(&persistence, &ids).await;
+        let err = s.move_member(o, n, k).await.unwrap_err();
+        assert!(matches!(err, GroupError::InvalidMemberId), "{err:?}");
+        assert_eq!(group_rows(&persistence, &ids).await, before);
+        assert_eq!(s.get(o).await.unwrap().unwrap().member_groups, vec![k]);
+        assert!(s.get(n).await.unwrap().unwrap().member_groups.is_empty());
+    }
+
+    /// Run with a chain bound and with none.
+    async fn member_delay_contract(s: &GroupStore) {
+        use evo_witness::GroupMemberKind::{Device, Group as GroupKind};
+        let master = s
+            .create("Master", &["dev-a".into(), "dev-b".into()])
+            .await
+            .unwrap();
+        let sub = s.create("Sub", &["dev-c".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        s.add_member_group(m, sb).await.unwrap();
+        // A device whose id equals the member group's id.
+        s.add_member(m, sb).await.unwrap();
+
+        let g = read_both(s, m).await;
+        assert_delay_entries_match_members(&g);
+        assert_eq!(g.member_delays.len(), 4);
+        assert!(g.member_delays.iter().all(|e| e.delay_ms == 0));
+        // The device named like the group is the only place the id
+        // appears in `members`.
+        assert_eq!(g.members.iter().filter(|d| d.as_str() == sb).count(), 1);
+
+        // Set one of each kind; the device and the group sharing an id
+        // keep separate delays.
+        s.set_member_delay(m, Device, "dev-a", 120).await.unwrap();
+        s.set_member_delay(m, Device, sb, 40).await.unwrap();
+        let g = s.set_member_delay(m, GroupKind, sb, 300).await.unwrap();
+        assert_eq!(delay_entry(&g, Device, "dev-a"), 120);
+        assert_eq!(delay_entry(&g, Device, "dev-b"), 0);
+        assert_eq!(delay_entry(&g, Device, sb), 40);
+        assert_eq!(delay_entry(&g, GroupKind, sb), 300);
+        assert_delay_entries_match_members(&g);
+        // `members` stays the three device ids; the group id is not added.
+        assert_eq!(g.members.len(), 3);
+        let g = read_both(s, m).await;
+        assert_eq!(delay_entry(&g, GroupKind, sb), 300);
+        assert_eq!(delay_entry(&g, Device, sb), 40);
+
+        // The bounds are valid, replace the value, and read back.
+        s.set_member_delay(m, Device, "dev-b", 2000).await.unwrap();
+        assert_eq!(delay_entry(&read_both(s, m).await, Device, "dev-b"), 2000);
+        s.set_member_delay(m, Device, "dev-b", 0).await.unwrap();
+        assert_eq!(delay_entry(&read_both(s, m).await, Device, "dev-b"), 0);
+
+        // Out of range is refused and nothing is stored, and is checked
+        // before the member.
+        for bad in [-1, 2001, i32::MIN, i32::MAX] {
+            for who in ["dev-a", "ghost"] {
+                let err =
+                    s.set_member_delay(m, Device, who, bad).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        GroupError::Persistence(PersistenceError::Invalid(_))
+                    ),
+                    "{bad} {who}: {err:?}"
+                );
+            }
+        }
+        assert_eq!(delay_entry(&read_both(s, m).await, Device, "dev-a"), 120);
+
+        // A member that is not there, in either kind, is not found.
+        for (kind, who) in [
+            (Device, "ghost"),
+            (GroupKind, "dev-a"),
+            (GroupKind, "ghost"),
+        ] {
+            let err = s.set_member_delay(m, kind, who, 10).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    GroupError::Persistence(PersistenceError::NotFound(_))
+                ),
+                "{kind:?} {who}: {err:?}"
+            );
+        }
+        let err = s
+            .set_member_delay("ghost", Device, "dev-a", 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GroupError::Persistence(PersistenceError::NotFound(_))
+        ));
+        assert!(matches!(
+            s.set_member_delay(m, Device, "  ", 10).await.unwrap_err(),
+            GroupError::InvalidMemberId
+        ));
+
+        // A released member's delay does not survive.
+        s.remove_member(m, "dev-a").await.unwrap();
+        let g = read_both(s, m).await;
+        assert!(!g
+            .member_delays
+            .iter()
+            .any(|e| e.kind == Device && e.member_id == "dev-a"));
+        s.add_member(m, "dev-a").await.unwrap();
+        assert_eq!(delay_entry(&read_both(s, m).await, Device, "dev-a"), 0);
+        s.remove_member_group(m, sb).await.unwrap();
+        let g = read_both(s, m).await;
+        assert!(!g.member_delays.iter().any(|e| e.kind == GroupKind));
+        // The device sharing the id keeps its delay.
+        assert_eq!(delay_entry(&g, Device, sb), 40);
+        s.add_member_group(m, sb).await.unwrap();
+        assert_eq!(delay_entry(&read_both(s, m).await, GroupKind, sb), 0);
+    }
+
+    #[tokio::test]
+    async fn member_delay_is_set_and_read_back_without_a_chain() {
+        member_delay_contract(&store()).await;
+    }
+
+    #[tokio::test]
+    async fn member_delay_is_set_and_read_back_on_the_chain() {
+        let (s, _runtime) = canonical_store().await;
+        member_delay_contract(&s).await;
+    }
+
+    /// On a chain: one op per real change, none for a refusal or for
+    /// the value the member already reads, and a second projection
+    /// built from the chain alone holds the same delays.
+    #[tokio::test]
+    async fn member_delay_appends_one_op_per_real_change() {
+        use evo_witness::GroupMemberKind::{Device, Group as GroupKind};
+        let (s, runtime) = canonical_store().await;
+        let master = s.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = s.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        s.add_member_group(m, sb).await.unwrap();
+        let len = runtime.chain_length();
+        let mut rx = s.subscribe();
+
+        s.set_member_delay(m, Device, "dev-a", 120).await.unwrap();
+        assert_eq!(runtime.chain_length(), len + 1);
+        assert_eq!(
+            runtime.snapshot_chain().pop().unwrap().op.kind(),
+            "set_member_delay"
+        );
+        assert!(matches!(rx.try_recv(), Ok(GroupChange::Updated(_))));
+        // The value already held: nothing appended, nothing broadcast.
+        s.set_member_delay(m, Device, "dev-a", 120).await.unwrap();
+        s.set_member_delay(m, Device, "dev-b-not-a-member", 0)
+            .await
+            .unwrap_err();
+        assert_eq!(runtime.chain_length(), len + 1);
+        assert!(rx.try_recv().is_err());
+        // Zero on a member that never had one is also the held value.
+        s.set_member_delay(m, GroupKind, sb, 0).await.unwrap();
+        assert_eq!(runtime.chain_length(), len + 1);
+        // Refusals append nothing.
+        for (kind, who, ms) in [
+            (Device, "dev-a", 2001),
+            (Device, "dev-a", -1),
+            (Device, "ghost", 10),
+            (GroupKind, "dev-a", 10),
+        ] {
+            assert!(s.set_member_delay(m, kind, who, ms).await.is_err());
+        }
+        assert_eq!(runtime.chain_length(), len + 1);
+
+        s.set_member_delay(m, GroupKind, sb, 300).await.unwrap();
+        let live = runtime.current_projection();
+        let replayed =
+            crate::domain_witness::projection::DomainStateView::project_chain(
+                &runtime.snapshot_chain(),
+            );
+        assert_eq!(replayed.groups, live.groups);
+        assert_eq!(replayed.member_delay(m, Device, "dev-a"), Some(120));
+        assert_eq!(replayed.member_delay(m, GroupKind, sb), Some(300));
+        assert_eq!(
+            replayed.groups.get(m).unwrap().members,
+            vec!["dev-a".to_string()]
+        );
+    }
+
+    /// A newly created group, a record from an older steward, and the
+    /// wire key.
+    #[tokio::test]
+    async fn member_delays_are_always_on_the_record() {
+        let s = store();
+        let g = s.create("Solo", &["dev-a".into()]).await.unwrap();
+        let json = serde_json::to_value(&g).unwrap();
+        assert_eq!(
+            json["member_delays"],
+            serde_json::json!([
+                {"kind": "device", "member_id": "dev-a", "delay_ms": 0}
+            ])
+        );
+        let mut old = serde_json::to_value(&g).unwrap();
+        old.as_object_mut().unwrap().remove("member_delays");
+        let back: Group = serde_json::from_value(old).unwrap();
+        assert!(back.member_delays.is_empty());
     }
 }

@@ -460,6 +460,25 @@ pub const SCHEMA_VERSION_METADATA_PRIVACY_MODE: u32 = 43;
 /// "operator has not set a priority" sentinel.
 pub const SCHEMA_VERSION_ONLINE_PROVIDERS_PRIORITY_UNFLATTEN: u32 = 44;
 
+/// Schema version that gives `multiroom_group_members` an explicit
+/// `member_kind` (`device` or `group`) and renames `device_id` to
+/// `member_id`. Every earlier row becomes a device member.
+pub const SCHEMA_VERSION_GROUP_MEMBER_KIND: u32 = 45;
+
+/// Schema version that adds `multiroom_member_delays`: a per-member
+/// delay of 0 to 2000 ms, keyed like the membership row it belongs
+/// to. Stored and read back; the receiver adds this device's own
+/// device-kind delay to its render time, and a group-kind delay is the
+/// parent delay for the devices in that member group, and is not added
+/// as this device's own delay.
+pub const SCHEMA_VERSION_MEMBER_DELAYS: u32 = 46;
+
+/// Smallest per-member delay, in milliseconds.
+pub const MEMBER_DELAY_MIN_MS: i32 = 0;
+
+/// Largest per-member delay, in milliseconds.
+pub const MEMBER_DELAY_MAX_MS: i32 = 2000;
+
 /// Maximum schema version this build of the steward understands.
 ///
 /// On open, [`SqlitePersistenceStore`] refuses to operate on a
@@ -467,8 +486,7 @@ pub const SCHEMA_VERSION_ONLINE_PROVIDERS_PRIORITY_UNFLATTEN: u32 = 44;
 /// than this constant. Downgrades are not supported; an operator
 /// running an older steward against a newer database must restore
 /// from a pre-upgrade backup.
-pub const SUPPORTED_SCHEMA_VERSION: u32 =
-    SCHEMA_VERSION_ONLINE_PROVIDERS_PRIORITY_UNFLATTEN;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = SCHEMA_VERSION_MEMBER_DELAYS;
 
 /// Logical keys used in the `meta` table. Constants are kept in one
 /// place so a misspelling produces a compile error rather than a
@@ -750,6 +768,16 @@ const MIGRATION_043_METADATA_PRIVACY_MODE: &str =
 const MIGRATION_044_ONLINE_PROVIDERS_PRIORITY_UNFLATTEN: &str =
     include_str!("../migrations/044_online_providers_priority_unflatten.sql");
 
+/// Rebuild of `multiroom_group_members` so a member is a device or
+/// a group: explicit `member_kind`, `device_id` renamed to
+/// `member_id`, primary key widened to include the kind.
+const MIGRATION_045_GROUP_MEMBER_KIND: &str =
+    include_str!("../migrations/045_group_member_kind.sql");
+
+/// `multiroom_member_delays`: the per-member delay table.
+const MIGRATION_046_MEMBER_DELAYS: &str =
+    include_str!("../migrations/046_member_delays.sql");
+
 /// Errors raised by the persistence layer.
 ///
 /// Variants are structured so callers can match on the failure mode
@@ -772,6 +800,47 @@ fn sqlite_err(
         context: context.into(),
         detail: source.to_string(),
     }
+}
+
+/// Raw columns of one `multiroom_group_members` row, read inside
+/// the rusqlite row callback. The kind token is decoded afterwards
+/// so an unknown token surfaces as a [`PersistenceError`] rather
+/// than a driver error.
+type GroupMemberRow = (String, String, String, i64);
+
+fn read_group_member_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<GroupMemberRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+/// Whether `(group_id, kind, member_id)` is a current membership
+/// row. Takes a connection or a transaction.
+fn sqlite_is_member(
+    conn: &Connection,
+    group_id: &str,
+    kind: PersistedGroupMemberKind,
+    member_id: &str,
+) -> Result<bool, PersistenceError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM multiroom_group_members \
+         WHERE group_id = ?1 AND member_kind = ?2 AND member_id = ?3)",
+        rusqlite::params![group_id, kind.as_sql(), member_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n != 0)
+    .map_err(|e| sqlite_err("check group membership", e))
+}
+
+fn group_member_from_row(
+    (group_id, kind, member_id, joined_at_ms): GroupMemberRow,
+) -> Result<PersistedGroupMember, PersistenceError> {
+    Ok(PersistedGroupMember {
+        group_id,
+        kind: PersistedGroupMemberKind::from_sql(&kind)?,
+        member_id,
+        joined_at_ms: joined_at_ms as u64,
+    })
 }
 
 /// Construct a [`PersistenceError::Io`] from a `std::io::Error`,
@@ -3670,31 +3739,133 @@ pub trait PersistenceStore: Send + Sync + std::fmt::Debug {
 
     /// Delete one group by canonical id. Cascades to
     /// `multiroom_group_members` (every membership row for
-    /// the group is removed). Idempotent on absent ids.
+    /// the group is removed) and removes the rows of other
+    /// groups that hold this group as a member, with the delay
+    /// rows of both. Idempotent on absent ids.
     fn delete_group<'a>(
         &'a self,
         group_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>;
 
-    /// Insert one row in `multiroom_group_members`.
-    /// Idempotent on the (group_id, device_id) pair — re-
-    /// puts replace `joined_at_ms` in place.
+    /// Insert one row in `multiroom_group_members`. The member
+    /// is a device or a group. Idempotent on the
+    /// (group_id, kind, member_id) triple — re-puts replace
+    /// `joined_at_ms` in place.
+    ///
+    /// A group member is checked against the depth rule inside
+    /// the same atomic step as the write: both groups must exist,
+    /// a group cannot be its own member, the member group must
+    /// not already hold a group, the receiving group must not
+    /// already be inside a group, and the member group must not
+    /// already be a member of a different group (one immediate
+    /// parent; the first parent stays). A violation returns
+    /// [`PersistenceError::Invalid`] (or
+    /// [`PersistenceError::NotFound`] for an unknown group) and
+    /// writes nothing. A device member is not checked.
     fn put_group_member<'a>(
         &'a self,
         record: PersistedGroupMember,
     ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>;
 
-    /// Delete one membership row by (group_id, device_id).
-    /// Idempotent on absent rows.
+    /// Delete one device membership row by (group_id,
+    /// device_id), and that device member's delay row. Idempotent
+    /// on absent rows. Never removes a group member or a group
+    /// member's delay, even one whose id equals `device_id`.
     fn delete_group_member<'a>(
         &'a self,
         group_id: &'a str,
         device_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>;
 
-    /// List every membership row for one group, ordered by
-    /// `joined_at_ms` ascending. Returns an empty vec when
-    /// the group has no members or does not exist.
+    /// Delete the one membership row that holds `member_group_id`
+    /// as a group member of `group_id`. Idempotent: an absent row
+    /// is a success and changes nothing. Only the membership row
+    /// and that group member's delay row go: the member group itself, its own members, and any
+    /// device row that shares the id stay, and the member group
+    /// may afterwards be stored under a different parent.
+    fn delete_member_group<'a>(
+        &'a self,
+        group_id: &'a str,
+        member_group_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>;
+
+    /// Move one member group from `from_group_id` to `to_group_id`
+    /// in one atomic step: the membership row under the source goes,
+    /// the one under the destination arrives, and both groups'
+    /// `modified_at_ms` become `now_ms`. The member group itself, its
+    /// own members, and any device row that shares its id stay. The
+    /// delay the source stored for it is dropped and the destination
+    /// reads 0; it is not copied.
+    ///
+    /// The destination is admitted by the depth rule
+    /// ([`PersistenceError::Invalid`], or [`PersistenceError::NotFound`]
+    /// for an unknown group) with the source's membership left out of
+    /// the one-parent check. A group on both sides, a source the
+    /// member group is not a member of, and a member group that sits
+    /// under a third group are all refused. A refusal writes nothing,
+    /// and a success leaves the member group under the destination
+    /// alone: it is never between parents.
+    fn move_member_group<'a>(
+        &'a self,
+        from_group_id: &'a str,
+        to_group_id: &'a str,
+        member_group_id: &'a str,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>;
+
+    /// Store the delay, in milliseconds, of one member of a group.
+    /// The member is named by `(group_id, kind, member_id)` and
+    /// must already be a member of the group, else
+    /// [`PersistenceError::NotFound`] and nothing is stored. A
+    /// value outside 0..=2000 is [`PersistenceError::Invalid`] and
+    /// nothing is stored. A re-put replaces the value. A device
+    /// and a group that share an id string have separate delays.
+    /// The receiver adds this device's own device-kind delay to its
+    /// render time, and a group-kind delay is the parent delay for the
+    /// devices in that member group, and is not added as this device's
+    /// own delay.
+    fn put_member_delay<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: PersistedGroupMemberKind,
+        member_id: &'a str,
+        delay_ms: i32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>;
+
+    /// Read the delay, in milliseconds, of one member of a group.
+    /// A member with no stored delay reads 0. A name that is not a
+    /// current member is [`PersistenceError::NotFound`].
+    fn member_delay<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: PersistedGroupMemberKind,
+        member_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, PersistenceError>> + Send + 'a>>;
+
+    /// The clock shape for a group, chosen from the number of
+    /// distinct devices in it: zero through thirty is
+    /// [`GroupClockTopology::FlatFanout`], thirty-one or more is
+    /// [`GroupClockTopology::TwoHop`]. Counts the group's own
+    /// device members and the device members of each group it
+    /// holds, and no further. A group id is not a device, and a
+    /// device named more than once counts once. An unknown group is
+    /// [`PersistenceError::NotFound`]. The choice is derived on
+    /// read and never stored.
+    fn group_clock_topology<'a>(
+        &'a self,
+        group_id: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<GroupClockTopology, PersistenceError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    /// List every membership row for one group, device and
+    /// group members both, ordered by `joined_at_ms` ascending.
+    /// Each row carries its kind. Returns an empty vec when the
+    /// group has no members or does not exist.
     fn list_group_members<'a>(
         &'a self,
         group_id: &'a str,
@@ -3710,8 +3881,9 @@ pub trait PersistenceStore: Send + Sync + std::fmt::Debug {
         >,
     >;
 
-    /// List every group a given device id participates in,
-    /// ordered by `joined_at_ms` ascending.
+    /// List every group a given device id participates in as a
+    /// device member, ordered by `joined_at_ms` ascending. A
+    /// group member whose id equals `device_id` is not returned.
     fn list_groups_for_device<'a>(
         &'a self,
         device_id: &'a str,
@@ -4036,19 +4208,284 @@ pub struct PersistedDomainMember {
 /// sites.
 pub type PersistedSourceHostElection = evo_primitives::SourceHostElection;
 
+/// What a group member is: a device, or another group.
+///
+/// Depth stops at two. A group may contain a group, and that inner
+/// group contains devices; a group that is itself inside a group
+/// cannot take a group member of its own. The store refuses the
+/// third level at write time (see
+/// [`PersistenceStore::put_group_member`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersistedGroupMemberKind {
+    /// The member is a device; `member_id` is its canonical id.
+    Device,
+    /// The member is a group; `member_id` is its `group_id`.
+    Group,
+}
+
+impl PersistedGroupMemberKind {
+    /// Stable token stored in `multiroom_group_members.member_kind`.
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            PersistedGroupMemberKind::Device => "device",
+            PersistedGroupMemberKind::Group => "group",
+        }
+    }
+
+    /// Inverse of [`Self::as_sql`]. Unknown tokens are refused: the
+    /// column carries a CHECK, so one reaching here is corruption
+    /// and must not be read as a device.
+    fn from_sql(raw: &str) -> Result<Self, PersistenceError> {
+        match raw {
+            "device" => Ok(PersistedGroupMemberKind::Device),
+            "group" => Ok(PersistedGroupMemberKind::Group),
+            other => Err(PersistenceError::Invalid(format!(
+                "unknown multiroom_group_members.member_kind {other:?}"
+            ))),
+        }
+    }
+}
+
 /// Persisted shape of one row in `multiroom_group_members`.
-/// Each row is one (group_id, device_id) pair; the device
-/// id is stored as an opaque UUIDv4 string and may name the
-/// local node or any remote peer.
+/// Each row is one (group_id, kind, member_id) triple. A device
+/// member's id is an opaque UUIDv4 string and may name the local
+/// node or any remote peer; a group member's id is a `group_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedGroupMember {
     /// The group this row belongs to.
     pub group_id: String,
-    /// The device id participating in the group.
-    pub device_id: String,
-    /// Wall-clock millisecond timestamp the device was
+    /// Whether `member_id` names a device or a group.
+    pub kind: PersistedGroupMemberKind,
+    /// The device id or group id participating in the group.
+    pub member_id: String,
+    /// Wall-clock millisecond timestamp the member was
     /// added to the group.
     pub joined_at_ms: u64,
+}
+
+impl PersistedGroupMember {
+    /// A device member.
+    pub fn device(
+        group_id: impl Into<String>,
+        device_id: impl Into<String>,
+        joined_at_ms: u64,
+    ) -> Self {
+        Self {
+            group_id: group_id.into(),
+            kind: PersistedGroupMemberKind::Device,
+            member_id: device_id.into(),
+            joined_at_ms,
+        }
+    }
+
+    /// A member that is itself a group.
+    pub fn group(
+        group_id: impl Into<String>,
+        member_group_id: impl Into<String>,
+        joined_at_ms: u64,
+    ) -> Self {
+        Self {
+            group_id: group_id.into(),
+            kind: PersistedGroupMemberKind::Group,
+            member_id: member_group_id.into(),
+            joined_at_ms,
+        }
+    }
+
+    /// The device id when this member is a device, `None` for a
+    /// group member. The flat-group view reads members through this
+    /// so a group id is never taken for a device id.
+    pub fn into_device_id(self) -> Option<String> {
+        match self.kind {
+            PersistedGroupMemberKind::Device => Some(self.member_id),
+            PersistedGroupMemberKind::Group => None,
+        }
+    }
+}
+
+/// Facts the depth rule reads about a proposed group member. The
+/// SQLite and in-memory stores and the chain projection each gather
+/// these and call [`check_group_member_admission`], so the rule is
+/// written once.
+pub(crate) struct GroupMemberAdmission<'a> {
+    pub(crate) parent_group_id: &'a str,
+    pub(crate) child_group_id: &'a str,
+    pub(crate) parent_exists: bool,
+    pub(crate) child_exists: bool,
+    /// The child already holds at least one group member.
+    pub(crate) child_has_group_members: bool,
+    /// The parent is already a member of some group.
+    pub(crate) parent_is_group_member: bool,
+    /// The child is already a member of a group other than the
+    /// parent. A group has at most one immediate parent.
+    pub(crate) child_has_other_parent: bool,
+}
+
+/// The depth rule for a group member that is a group. Depth stops
+/// at two: Group -> Group -> Device. Adding the child under the
+/// parent is refused when either side already has a group beneath
+/// or above it, because the result would be three levels. A group
+/// has at most one immediate parent: a child that already sits
+/// under a different group is refused and the first parent stays.
+pub(crate) fn check_group_member_admission(
+    a: &GroupMemberAdmission<'_>,
+) -> Result<(), PersistenceError> {
+    if a.parent_group_id == a.child_group_id {
+        return Err(PersistenceError::Invalid(format!(
+            "group {} cannot be a member of itself",
+            a.parent_group_id
+        )));
+    }
+    if !a.parent_exists {
+        return Err(PersistenceError::NotFound(format!(
+            "group {}",
+            a.parent_group_id
+        )));
+    }
+    if !a.child_exists {
+        return Err(PersistenceError::NotFound(format!(
+            "group {}",
+            a.child_group_id
+        )));
+    }
+    if a.child_has_group_members {
+        return Err(PersistenceError::Invalid(format!(
+            "group {} already holds a group; making it a member of {} \
+             would nest three levels deep (depth stops at two)",
+            a.child_group_id, a.parent_group_id
+        )));
+    }
+    if a.parent_is_group_member {
+        return Err(PersistenceError::Invalid(format!(
+            "group {} is already inside a group; giving it group {} as a \
+             member would nest three levels deep (depth stops at two)",
+            a.parent_group_id, a.child_group_id
+        )));
+    }
+    if a.child_has_other_parent {
+        return Err(PersistenceError::Invalid(format!(
+            "group {} is already a member of another group; a group has \
+             one immediate parent, so it cannot also be a member of {}",
+            a.child_group_id, a.parent_group_id
+        )));
+    }
+    Ok(())
+}
+
+/// Facts the move rule reads about a member group that changes
+/// parent. The SQLite and in-memory stores and the chain projection
+/// each gather these and call [`check_group_move_admission`], so the
+/// rule is written once.
+pub(crate) struct GroupMoveAdmission<'a> {
+    pub(crate) from_group_id: &'a str,
+    pub(crate) to_group_id: &'a str,
+    pub(crate) child_group_id: &'a str,
+    pub(crate) from_exists: bool,
+    pub(crate) to_exists: bool,
+    pub(crate) child_exists: bool,
+    /// The child is a group member of the source.
+    pub(crate) child_is_member_of_from: bool,
+    /// The child already holds at least one group member.
+    pub(crate) child_has_group_members: bool,
+    /// The destination is already a member of some group.
+    pub(crate) to_is_group_member: bool,
+    /// The child is a group member of a group that is neither the
+    /// source nor the destination. A group has one immediate parent.
+    pub(crate) child_has_parent_besides_from_and_to: bool,
+}
+
+/// The rule for moving a member group from one parent to another. The
+/// destination is admitted by [`check_group_member_admission`], with
+/// the source's membership left out of the one-parent check, because
+/// the move ends it. A group cannot be on both sides, the source must
+/// exist, and the child must be a member of the source. A refusal
+/// changes nothing.
+pub(crate) fn check_group_move_admission(
+    a: &GroupMoveAdmission<'_>,
+) -> Result<(), PersistenceError> {
+    if a.from_group_id == a.to_group_id {
+        return Err(PersistenceError::Invalid(format!(
+            "group {} is on both sides of the move",
+            a.from_group_id
+        )));
+    }
+    if !a.from_exists {
+        return Err(PersistenceError::NotFound(format!(
+            "group {}",
+            a.from_group_id
+        )));
+    }
+    check_group_member_admission(&GroupMemberAdmission {
+        parent_group_id: a.to_group_id,
+        child_group_id: a.child_group_id,
+        parent_exists: a.to_exists,
+        child_exists: a.child_exists,
+        child_has_group_members: a.child_has_group_members,
+        parent_is_group_member: a.to_is_group_member,
+        child_has_other_parent: a.child_has_parent_besides_from_and_to,
+    })?;
+    if !a.child_is_member_of_from {
+        return Err(PersistenceError::Invalid(format!(
+            "group {} is not a member of group {}",
+            a.child_group_id, a.from_group_id
+        )));
+    }
+    Ok(())
+}
+
+/// Largest device count that keeps a group on flat fanout. Thirty
+/// devices or fewer is [`GroupClockTopology::FlatFanout`]; thirty-one
+/// or more is [`GroupClockTopology::TwoHop`].
+pub const FLAT_FANOUT_MAX_DEVICES: usize = 30;
+
+/// How clock sync is shaped for a group, chosen from the number of
+/// distinct devices in it. Derived on read, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupClockTopology {
+    /// Every device syncs directly to the group's source-host.
+    FlatFanout,
+    /// Subgroup leaders sync to the master and member devices sync
+    /// to their subgroup leader.
+    TwoHop,
+}
+
+/// The one chooser, shared by both stores: a distinct-device count
+/// in, the clock shape out.
+fn select_clock_topology(distinct_devices: usize) -> GroupClockTopology {
+    if distinct_devices <= FLAT_FANOUT_MAX_DEVICES {
+        GroupClockTopology::FlatFanout
+    } else {
+        GroupClockTopology::TwoHop
+    }
+}
+
+/// Count distinct device ids and choose the shape. A device named
+/// twice (in the group and in a subgroup, or in two subgroups)
+/// counts once.
+pub(crate) fn clock_topology_for_devices<'a>(
+    device_ids: impl IntoIterator<Item = &'a str>,
+) -> GroupClockTopology {
+    let distinct: std::collections::HashSet<&str> =
+        device_ids.into_iter().collect();
+    select_clock_topology(distinct.len())
+}
+
+/// The one range check for a per-member delay, shared by both
+/// stores. Returns the delay as an unsigned value, or
+/// [`PersistenceError::Invalid`] when it is outside
+/// [`MEMBER_DELAY_MIN_MS`]..=[`MEMBER_DELAY_MAX_MS`].
+pub(crate) fn check_member_delay_ms(
+    delay_ms: i32,
+) -> Result<u32, PersistenceError> {
+    if !(MEMBER_DELAY_MIN_MS..=MEMBER_DELAY_MAX_MS).contains(&delay_ms) {
+        return Err(PersistenceError::Invalid(format!(
+            "member delay {delay_ms} ms is outside \
+             {MEMBER_DELAY_MIN_MS}..={MEMBER_DELAY_MAX_MS} ms"
+        )));
+    }
+    Ok(delay_ms as u32)
 }
 
 /// Persisted shape of one row in `device_role`. Each row
@@ -5583,6 +6020,22 @@ fn run_migrations(conn: &mut Connection) -> Result<(), PersistenceError> {
         conn.execute_batch(MIGRATION_044_ONLINE_PROVIDERS_PRIORITY_UNFLATTEN)
             .map_err(|e| PersistenceError::MigrationFailed {
                 version: SCHEMA_VERSION_ONLINE_PROVIDERS_PRIORITY_UNFLATTEN,
+                detail: e.to_string(),
+            })?;
+    }
+
+    if current < SCHEMA_VERSION_GROUP_MEMBER_KIND {
+        conn.execute_batch(MIGRATION_045_GROUP_MEMBER_KIND)
+            .map_err(|e| PersistenceError::MigrationFailed {
+                version: SCHEMA_VERSION_GROUP_MEMBER_KIND,
+                detail: e.to_string(),
+            })?;
+    }
+
+    if current < SCHEMA_VERSION_MEMBER_DELAYS {
+        conn.execute_batch(MIGRATION_046_MEMBER_DELAYS)
+            .map_err(|e| PersistenceError::MigrationFailed {
+                version: SCHEMA_VERSION_MEMBER_DELAYS,
                 detail: e.to_string(),
             })?;
     }
@@ -12902,11 +13355,37 @@ impl PersistenceStore for SqlitePersistenceStore {
                 // INIT_PRAGMAS, so the FK cascade declared
                 // on multiroom_group_members fires
                 // automatically here.
-                conn.execute(
+                //
+                // A group held as a member of another group is a
+                // row in that group's membership with no FK to
+                // follow, so those rows are removed here in the
+                // same transaction as the group.
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| sqlite_err("begin delete_group", e))?;
+                tx.execute(
+                    "DELETE FROM multiroom_group_members \
+                     WHERE member_kind = 'group' AND member_id = ?1",
+                    rusqlite::params![id],
+                )
+                .map_err(|e| {
+                    sqlite_err("delete multiroom_group member refs", e)
+                })?;
+                tx.execute(
+                    "DELETE FROM multiroom_member_delays \
+                     WHERE member_kind = 'group' AND member_id = ?1",
+                    rusqlite::params![id],
+                )
+                .map_err(|e| {
+                    sqlite_err("delete multiroom_group delay refs", e)
+                })?;
+                tx.execute(
                     "DELETE FROM multiroom_groups WHERE group_id = ?1",
                     rusqlite::params![id],
                 )
                 .map_err(|e| sqlite_err("delete multiroom_group", e))?;
+                tx.commit()
+                    .map_err(|e| sqlite_err("commit delete_group", e))?;
                 Ok(())
             })
             .await
@@ -12920,19 +13399,93 @@ impl PersistenceStore for SqlitePersistenceStore {
     {
         Box::pin(async move {
             self.interact("put_group_member", move |conn| {
-                conn.execute(
+                // The depth check and the write share one
+                // IMMEDIATE transaction: the write lock is taken
+                // before the facts are read, so a concurrent
+                // writer cannot change them between the check and
+                // the insert.
+                let tx = conn
+                    .transaction_with_behavior(
+                        rusqlite::TransactionBehavior::Immediate,
+                    )
+                    .map_err(|e| sqlite_err("begin put_group_member", e))?;
+                if record.kind == PersistedGroupMemberKind::Group {
+                    let exists = |id: &str| -> Result<bool, PersistenceError> {
+                        tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM multiroom_groups \
+                             WHERE group_id = ?1)",
+                            rusqlite::params![id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|n| n != 0)
+                        .map_err(|e| sqlite_err("check group exists", e))
+                    };
+                    let child_has_group_members = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM \
+                             multiroom_group_members \
+                             WHERE group_id = ?1 AND member_kind = 'group')",
+                            rusqlite::params![record.member_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|n| n != 0)
+                        .map_err(|e| {
+                            sqlite_err("check child group members", e)
+                        })?;
+                    let parent_is_group_member = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM \
+                             multiroom_group_members \
+                             WHERE member_kind = 'group' AND member_id = ?1)",
+                            rusqlite::params![record.group_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|n| n != 0)
+                        .map_err(|e| {
+                            sqlite_err("check parent group membership", e)
+                        })?;
+                    let child_has_other_parent = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM \
+                             multiroom_group_members \
+                             WHERE member_kind = 'group' \
+                               AND member_id = ?1 AND group_id <> ?2)",
+                            rusqlite::params![
+                                record.member_id,
+                                record.group_id
+                            ],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|n| n != 0)
+                        .map_err(|e| {
+                            sqlite_err("check child group parent", e)
+                        })?;
+                    check_group_member_admission(&GroupMemberAdmission {
+                        parent_group_id: &record.group_id,
+                        child_group_id: &record.member_id,
+                        parent_exists: exists(&record.group_id)?,
+                        child_exists: exists(&record.member_id)?,
+                        child_has_group_members,
+                        parent_is_group_member,
+                        child_has_other_parent,
+                    })?;
+                }
+                tx.execute(
                     "INSERT INTO multiroom_group_members \
-                     (group_id, device_id, joined_at_ms) \
-                     VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(group_id, device_id) DO UPDATE SET \
-                       joined_at_ms = excluded.joined_at_ms",
+                     (group_id, member_kind, member_id, joined_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(group_id, member_kind, member_id) \
+                     DO UPDATE SET joined_at_ms = excluded.joined_at_ms",
                     rusqlite::params![
                         record.group_id,
-                        record.device_id,
+                        record.kind.as_sql(),
+                        record.member_id,
                         record.joined_at_ms as i64,
                     ],
                 )
                 .map_err(|e| sqlite_err("upsert multiroom_group_member", e))?;
+                tx.commit()
+                    .map_err(|e| sqlite_err("commit put_group_member", e))?;
                 Ok(())
             })
             .await
@@ -12949,12 +13502,313 @@ impl PersistenceStore for SqlitePersistenceStore {
         let d = device_id.to_string();
         Box::pin(async move {
             self.interact("delete_group_member", move |conn| {
-                conn.execute(
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| sqlite_err("begin delete_group_member", e))?;
+                tx.execute(
                     "DELETE FROM multiroom_group_members \
-                     WHERE group_id = ?1 AND device_id = ?2",
+                     WHERE group_id = ?1 AND member_kind = 'device' \
+                       AND member_id = ?2",
                     rusqlite::params![g, d],
                 )
                 .map_err(|e| sqlite_err("delete multiroom_group_member", e))?;
+                tx.execute(
+                    "DELETE FROM multiroom_member_delays \
+                     WHERE group_id = ?1 AND member_kind = 'device' \
+                       AND member_id = ?2",
+                    rusqlite::params![g, d],
+                )
+                .map_err(|e| sqlite_err("delete member delay", e))?;
+                tx.commit()
+                    .map_err(|e| sqlite_err("commit delete_group_member", e))?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn group_clock_topology<'a>(
+        &'a self,
+        group_id: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<GroupClockTopology, PersistenceError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let id = group_id.to_string();
+        Box::pin(async move {
+            self.interact("group_clock_topology", move |conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| sqlite_err("begin group_clock_topology", e))?;
+                let known: i64 = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM multiroom_groups \
+                         WHERE group_id = ?1)",
+                        rusqlite::params![id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| sqlite_err("check group exists", e))?;
+                if known == 0 {
+                    return Err(PersistenceError::NotFound(format!(
+                        "group {id}"
+                    )));
+                }
+                // The group's own device members, and the device
+                // members of each group it holds. One level down,
+                // no further.
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT member_id FROM multiroom_group_members \
+                         WHERE member_kind = 'device' AND (group_id = ?1 \
+                           OR group_id IN (SELECT member_id \
+                             FROM multiroom_group_members \
+                             WHERE group_id = ?1 AND member_kind = 'group'))",
+                    )
+                    .map_err(|e| {
+                        sqlite_err("prepare group_clock_topology", e)
+                    })?;
+                let ids = stmt
+                    .query_map(rusqlite::params![id], |r| r.get::<_, String>(0))
+                    .map_err(|e| sqlite_err("query group_clock_topology", e))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        sqlite_err("collect group_clock_topology", e)
+                    })?;
+                Ok(clock_topology_for_devices(ids.iter().map(String::as_str)))
+            })
+            .await
+        })
+    }
+
+    fn put_member_delay<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: PersistedGroupMemberKind,
+        member_id: &'a str,
+        delay_ms: i32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>
+    {
+        let g = group_id.to_string();
+        let m = member_id.to_string();
+        Box::pin(async move {
+            let delay = check_member_delay_ms(delay_ms)?;
+            self.interact("put_member_delay", move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(
+                        rusqlite::TransactionBehavior::Immediate,
+                    )
+                    .map_err(|e| sqlite_err("begin put_member_delay", e))?;
+                if !sqlite_is_member(&tx, &g, kind, &m)? {
+                    return Err(PersistenceError::NotFound(format!(
+                        "{} member {m} of group {g}",
+                        kind.as_sql()
+                    )));
+                }
+                tx.execute(
+                    "INSERT INTO multiroom_member_delays \
+                     (group_id, member_kind, member_id, delay_ms) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(group_id, member_kind, member_id) \
+                     DO UPDATE SET delay_ms = excluded.delay_ms",
+                    rusqlite::params![g, kind.as_sql(), m, delay as i64],
+                )
+                .map_err(|e| sqlite_err("upsert member delay", e))?;
+                tx.commit()
+                    .map_err(|e| sqlite_err("commit put_member_delay", e))?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn member_delay<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: PersistedGroupMemberKind,
+        member_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, PersistenceError>> + Send + 'a>>
+    {
+        let g = group_id.to_string();
+        let m = member_id.to_string();
+        Box::pin(async move {
+            self.interact("member_delay", move |conn| {
+                if !sqlite_is_member(conn, &g, kind, &m)? {
+                    return Err(PersistenceError::NotFound(format!(
+                        "{} member {m} of group {g}",
+                        kind.as_sql()
+                    )));
+                }
+                let stored: Option<i64> =
+                    rusqlite::OptionalExtension::optional(conn.query_row(
+                        "SELECT delay_ms FROM multiroom_member_delays \
+                         WHERE group_id = ?1 AND member_kind = ?2 \
+                           AND member_id = ?3",
+                        rusqlite::params![g, kind.as_sql(), m],
+                        |r| r.get::<_, i64>(0),
+                    ))
+                    .map_err(|e| sqlite_err("read member delay", e))?;
+                Ok(stored.unwrap_or(0) as u32)
+            })
+            .await
+        })
+    }
+
+    fn delete_member_group<'a>(
+        &'a self,
+        group_id: &'a str,
+        member_group_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>
+    {
+        let g = group_id.to_string();
+        let m = member_group_id.to_string();
+        Box::pin(async move {
+            self.interact("delete_member_group", move |conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| sqlite_err("begin delete_member_group", e))?;
+                tx.execute(
+                    "DELETE FROM multiroom_group_members \
+                     WHERE group_id = ?1 AND member_kind = 'group' \
+                       AND member_id = ?2",
+                    rusqlite::params![g, m],
+                )
+                .map_err(|e| sqlite_err("delete multiroom_member_group", e))?;
+                tx.execute(
+                    "DELETE FROM multiroom_member_delays \
+                     WHERE group_id = ?1 AND member_kind = 'group' \
+                       AND member_id = ?2",
+                    rusqlite::params![g, m],
+                )
+                .map_err(|e| sqlite_err("delete member delay", e))?;
+                tx.commit()
+                    .map_err(|e| sqlite_err("commit delete_member_group", e))?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn move_member_group<'a>(
+        &'a self,
+        from_group_id: &'a str,
+        to_group_id: &'a str,
+        member_group_id: &'a str,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>
+    {
+        let from = from_group_id.to_string();
+        let to = to_group_id.to_string();
+        let child = member_group_id.to_string();
+        Box::pin(async move {
+            self.interact("move_member_group", move |conn| {
+                // The rule and the write share one IMMEDIATE
+                // transaction: the facts cannot change between the
+                // check and the move, and a failure part-way rolls
+                // the whole move back, so the member group is never
+                // left between parents.
+                let tx = conn
+                    .transaction_with_behavior(
+                        rusqlite::TransactionBehavior::Immediate,
+                    )
+                    .map_err(|e| sqlite_err("begin move_member_group", e))?;
+                let exists = |id: &str| -> Result<bool, PersistenceError> {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM multiroom_groups \
+                         WHERE group_id = ?1)",
+                        rusqlite::params![id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n != 0)
+                    .map_err(|e| sqlite_err("check group exists", e))
+                };
+                let child_has_group_members = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM \
+                         multiroom_group_members \
+                         WHERE group_id = ?1 AND member_kind = 'group')",
+                        rusqlite::params![child],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n != 0)
+                    .map_err(|e| sqlite_err("check child group members", e))?;
+                let to_is_group_member = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM \
+                         multiroom_group_members \
+                         WHERE member_kind = 'group' AND member_id = ?1)",
+                        rusqlite::params![to],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n != 0)
+                    .map_err(|e| {
+                        sqlite_err("check destination group membership", e)
+                    })?;
+                let child_has_parent_besides_from_and_to = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM \
+                         multiroom_group_members \
+                         WHERE member_kind = 'group' AND member_id = ?1 \
+                           AND group_id <> ?2 AND group_id <> ?3)",
+                        rusqlite::params![child, from, to],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n != 0)
+                    .map_err(|e| sqlite_err("check child group parent", e))?;
+                check_group_move_admission(&GroupMoveAdmission {
+                    from_group_id: &from,
+                    to_group_id: &to,
+                    child_group_id: &child,
+                    from_exists: exists(&from)?,
+                    to_exists: exists(&to)?,
+                    child_exists: exists(&child)?,
+                    child_is_member_of_from: sqlite_is_member(
+                        &tx,
+                        &from,
+                        PersistedGroupMemberKind::Group,
+                        &child,
+                    )?,
+                    child_has_group_members,
+                    to_is_group_member,
+                    child_has_parent_besides_from_and_to,
+                })?;
+                tx.execute(
+                    "DELETE FROM multiroom_group_members \
+                     WHERE group_id = ?1 AND member_kind = 'group' \
+                       AND member_id = ?2",
+                    rusqlite::params![from, child],
+                )
+                .map_err(|e| sqlite_err("delete source group member", e))?;
+                // The source's delay goes with the membership; the
+                // destination starts from 0.
+                tx.execute(
+                    "DELETE FROM multiroom_member_delays \
+                     WHERE group_id IN (?1, ?2) AND member_kind = 'group' \
+                       AND member_id = ?3",
+                    rusqlite::params![from, to, child],
+                )
+                .map_err(|e| sqlite_err("delete member delay", e))?;
+                tx.execute(
+                    "INSERT INTO multiroom_group_members \
+                     (group_id, member_kind, member_id, joined_at_ms) \
+                     VALUES (?1, 'group', ?2, ?3) \
+                     ON CONFLICT(group_id, member_kind, member_id) \
+                     DO UPDATE SET joined_at_ms = excluded.joined_at_ms",
+                    rusqlite::params![to, child, now_ms as i64],
+                )
+                .map_err(|e| {
+                    sqlite_err("insert destination group member", e)
+                })?;
+                tx.execute(
+                    "UPDATE multiroom_groups SET modified_at_ms = ?1 \
+                     WHERE group_id IN (?2, ?3)",
+                    rusqlite::params![now_ms as i64, from, to],
+                )
+                .map_err(|e| sqlite_err("touch moved groups", e))?;
+                tx.commit()
+                    .map_err(|e| sqlite_err("commit move_member_group", e))?;
                 Ok(())
             })
             .await
@@ -12980,24 +13834,20 @@ impl PersistenceStore for SqlitePersistenceStore {
             self.interact("list_group_members", move |conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT group_id, device_id, joined_at_ms \
+                        "SELECT group_id, member_kind, member_id, \
+                                joined_at_ms \
                          FROM multiroom_group_members \
                          WHERE group_id = ?1 \
-                         ORDER BY joined_at_ms ASC, device_id ASC",
+                         ORDER BY joined_at_ms ASC, member_kind ASC, \
+                                  member_id ASC",
                     )
                     .map_err(|e| sqlite_err("prepare list_group_members", e))?;
-                let rows = stmt
-                    .query_map(rusqlite::params![id], |r| {
-                        Ok(PersistedGroupMember {
-                            group_id: r.get(0)?,
-                            device_id: r.get(1)?,
-                            joined_at_ms: r.get::<_, i64>(2)? as u64,
-                        })
-                    })
+                let raw = stmt
+                    .query_map(rusqlite::params![id], read_group_member_row)
                     .map_err(|e| sqlite_err("query list_group_members", e))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| sqlite_err("collect list_group_members", e))?;
-                Ok(rows)
+                raw.into_iter().map(group_member_from_row).collect()
             })
             .await
         })
@@ -13022,28 +13872,23 @@ impl PersistenceStore for SqlitePersistenceStore {
             self.interact("list_groups_for_device", move |conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT group_id, device_id, joined_at_ms \
+                        "SELECT group_id, member_kind, member_id, \
+                                joined_at_ms \
                          FROM multiroom_group_members \
-                         WHERE device_id = ?1 \
+                         WHERE member_kind = 'device' AND member_id = ?1 \
                          ORDER BY joined_at_ms ASC, group_id ASC",
                     )
                     .map_err(|e| {
                         sqlite_err("prepare list_groups_for_device", e)
                     })?;
-                let rows = stmt
-                    .query_map(rusqlite::params![id], |r| {
-                        Ok(PersistedGroupMember {
-                            group_id: r.get(0)?,
-                            device_id: r.get(1)?,
-                            joined_at_ms: r.get::<_, i64>(2)? as u64,
-                        })
-                    })
+                let raw = stmt
+                    .query_map(rusqlite::params![id], read_group_member_row)
                     .map_err(|e| sqlite_err("query list_groups_for_device", e))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| {
                         sqlite_err("collect list_groups_for_device", e)
                     })?;
-                Ok(rows)
+                raw.into_iter().map(group_member_from_row).collect()
             })
             .await
         })
@@ -13696,7 +14541,14 @@ struct MemoryState {
     /// `(group_id, device_id)`. Cascade-on-group-delete is
     /// implemented in [`MemoryPersistenceStore::delete_group`]
     /// to mirror the SQLite foreign-key behaviour.
-    multiroom_group_members: HashMap<(String, String), PersistedGroupMember>,
+    multiroom_group_members: HashMap<
+        (String, PersistedGroupMemberKind, String),
+        PersistedGroupMember,
+    >,
+    /// Mirror of `multiroom_member_delays`, same key as the
+    /// membership row it belongs to.
+    multiroom_member_delays:
+        HashMap<(String, PersistedGroupMemberKind, String), u32>,
     /// Mirror of `source_host_elections` keyed by group id.
     /// Cascade-on-group-delete mirrors the SQLite FK.
     source_host_elections: HashMap<String, PersistedSourceHostElection>,
@@ -17177,7 +18029,20 @@ impl PersistenceStore for MemoryPersistenceStore {
             // Manual cascade — mirrors the FK ON DELETE
             // CASCADE declared on multiroom_group_members
             // and source_host_elections.
-            g.multiroom_group_members.retain(|(gid, _), _| gid != &id);
+            g.multiroom_group_members
+                .retain(|(gid, _, _), _| gid != &id);
+            // A group held as a member of another group has no FK
+            // to cascade through; the SQLite store removes these
+            // rows explicitly, and so does this one.
+            g.multiroom_group_members.retain(|(_, kind, mid), _| {
+                !(*kind == PersistedGroupMemberKind::Group && mid == &id)
+            });
+            // The delay rows follow the membership rows: this
+            // group's own, and those that name it as a member.
+            g.multiroom_member_delays.retain(|(gid, kind, mid), _| {
+                gid != &id
+                    && !(*kind == PersistedGroupMemberKind::Group && mid == &id)
+            });
             g.source_host_elections.remove(&id);
             Ok(())
         })
@@ -17190,8 +18055,43 @@ impl PersistenceStore for MemoryPersistenceStore {
     {
         Box::pin(async move {
             let mut g = self.inner.lock().await;
+            if record.kind == PersistedGroupMemberKind::Group {
+                let child_has_group_members =
+                    g.multiroom_group_members.keys().any(|(gid, kind, _)| {
+                        gid == &record.member_id
+                            && *kind == PersistedGroupMemberKind::Group
+                    });
+                let parent_is_group_member =
+                    g.multiroom_group_members.keys().any(|(_, kind, mid)| {
+                        *kind == PersistedGroupMemberKind::Group
+                            && mid == &record.group_id
+                    });
+                let child_has_other_parent =
+                    g.multiroom_group_members.keys().any(|(gid, kind, mid)| {
+                        *kind == PersistedGroupMemberKind::Group
+                            && mid == &record.member_id
+                            && gid != &record.group_id
+                    });
+                check_group_member_admission(&GroupMemberAdmission {
+                    parent_group_id: &record.group_id,
+                    child_group_id: &record.member_id,
+                    parent_exists: g
+                        .multiroom_groups
+                        .contains_key(&record.group_id),
+                    child_exists: g
+                        .multiroom_groups
+                        .contains_key(&record.member_id),
+                    child_has_group_members,
+                    parent_is_group_member,
+                    child_has_other_parent,
+                })?;
+            }
             g.multiroom_group_members.insert(
-                (record.group_id.clone(), record.device_id.clone()),
+                (
+                    record.group_id.clone(),
+                    record.kind,
+                    record.member_id.clone(),
+                ),
                 record,
             );
             Ok(())
@@ -17204,11 +18104,183 @@ impl PersistenceStore for MemoryPersistenceStore {
         device_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>
     {
-        let key = (group_id.to_string(), device_id.to_string());
+        let key = (
+            group_id.to_string(),
+            PersistedGroupMemberKind::Device,
+            device_id.to_string(),
+        );
         Box::pin(async move {
             let mut g = self.inner.lock().await;
             g.multiroom_group_members.remove(&key);
+            g.multiroom_member_delays.remove(&key);
             Ok(())
+        })
+    }
+
+    fn delete_member_group<'a>(
+        &'a self,
+        group_id: &'a str,
+        member_group_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>
+    {
+        let key = (
+            group_id.to_string(),
+            PersistedGroupMemberKind::Group,
+            member_group_id.to_string(),
+        );
+        Box::pin(async move {
+            let mut g = self.inner.lock().await;
+            g.multiroom_group_members.remove(&key);
+            g.multiroom_member_delays.remove(&key);
+            Ok(())
+        })
+    }
+
+    fn move_member_group<'a>(
+        &'a self,
+        from_group_id: &'a str,
+        to_group_id: &'a str,
+        member_group_id: &'a str,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>
+    {
+        let from = from_group_id.to_string();
+        let to = to_group_id.to_string();
+        let child = member_group_id.to_string();
+        Box::pin(async move {
+            // One lock covers the check and the move, so the member
+            // group is never seen between parents.
+            let mut g = self.inner.lock().await;
+            let group_kind = PersistedGroupMemberKind::Group;
+            let child_has_group_members = g
+                .multiroom_group_members
+                .keys()
+                .any(|(gid, kind, _)| gid == &child && *kind == group_kind);
+            let to_is_group_member = g
+                .multiroom_group_members
+                .keys()
+                .any(|(_, kind, mid)| *kind == group_kind && mid == &to);
+            let child_has_parent_besides_from_and_to =
+                g.multiroom_group_members.keys().any(|(gid, kind, mid)| {
+                    *kind == group_kind
+                        && mid == &child
+                        && gid != &from
+                        && gid != &to
+                });
+            let source_key = (from.clone(), group_kind, child.clone());
+            check_group_move_admission(&GroupMoveAdmission {
+                from_group_id: &from,
+                to_group_id: &to,
+                child_group_id: &child,
+                from_exists: g.multiroom_groups.contains_key(&from),
+                to_exists: g.multiroom_groups.contains_key(&to),
+                child_exists: g.multiroom_groups.contains_key(&child),
+                child_is_member_of_from: g
+                    .multiroom_group_members
+                    .contains_key(&source_key),
+                child_has_group_members,
+                to_is_group_member,
+                child_has_parent_besides_from_and_to,
+            })?;
+            g.multiroom_group_members.remove(&source_key);
+            g.multiroom_member_delays.remove(&source_key);
+            let dest_key = (to.clone(), group_kind, child.clone());
+            g.multiroom_member_delays.remove(&dest_key);
+            g.multiroom_group_members.insert(
+                dest_key,
+                PersistedGroupMember::group(to.clone(), child, now_ms),
+            );
+            for id in [&from, &to] {
+                if let Some(row) = g.multiroom_groups.get_mut(id) {
+                    row.modified_at_ms = now_ms;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn group_clock_topology<'a>(
+        &'a self,
+        group_id: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<GroupClockTopology, PersistenceError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let id = group_id.to_string();
+        Box::pin(async move {
+            let g = self.inner.lock().await;
+            if !g.multiroom_groups.contains_key(&id) {
+                return Err(PersistenceError::NotFound(format!("group {id}")));
+            }
+            // The group's own device members, and the device members
+            // of each group it holds. One level down, no further.
+            let held: Vec<&str> = g
+                .multiroom_group_members
+                .keys()
+                .filter(|(gid, kind, _)| {
+                    gid == &id && *kind == PersistedGroupMemberKind::Group
+                })
+                .map(|(_, _, mid)| mid.as_str())
+                .collect();
+            let ids = g
+                .multiroom_group_members
+                .keys()
+                .filter(|(gid, kind, _)| {
+                    *kind == PersistedGroupMemberKind::Device
+                        && (gid == &id || held.contains(&gid.as_str()))
+                })
+                .map(|(_, _, mid)| mid.as_str());
+            Ok(clock_topology_for_devices(ids))
+        })
+    }
+
+    fn put_member_delay<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: PersistedGroupMemberKind,
+        member_id: &'a str,
+        delay_ms: i32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PersistenceError>> + Send + 'a>>
+    {
+        let key = (group_id.to_string(), kind, member_id.to_string());
+        Box::pin(async move {
+            let delay = check_member_delay_ms(delay_ms)?;
+            let mut g = self.inner.lock().await;
+            if !g.multiroom_group_members.contains_key(&key) {
+                return Err(PersistenceError::NotFound(format!(
+                    "{} member {} of group {}",
+                    key.1.as_sql(),
+                    key.2,
+                    key.0
+                )));
+            }
+            g.multiroom_member_delays.insert(key, delay);
+            Ok(())
+        })
+    }
+
+    fn member_delay<'a>(
+        &'a self,
+        group_id: &'a str,
+        kind: PersistedGroupMemberKind,
+        member_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, PersistenceError>> + Send + 'a>>
+    {
+        let key = (group_id.to_string(), kind, member_id.to_string());
+        Box::pin(async move {
+            let g = self.inner.lock().await;
+            if !g.multiroom_group_members.contains_key(&key) {
+                return Err(PersistenceError::NotFound(format!(
+                    "{} member {} of group {}",
+                    key.1.as_sql(),
+                    key.2,
+                    key.0
+                )));
+            }
+            Ok(g.multiroom_member_delays.get(&key).copied().unwrap_or(0))
         })
     }
 
@@ -17232,13 +18304,14 @@ impl PersistenceStore for MemoryPersistenceStore {
             let mut rows: Vec<PersistedGroupMember> = g
                 .multiroom_group_members
                 .iter()
-                .filter(|((gid, _), _)| gid == &id)
+                .filter(|((gid, _, _), _)| gid == &id)
                 .map(|(_, v)| v.clone())
                 .collect();
             rows.sort_by(|a, b| {
                 a.joined_at_ms
                     .cmp(&b.joined_at_ms)
-                    .then_with(|| a.device_id.cmp(&b.device_id))
+                    .then_with(|| a.kind.as_sql().cmp(b.kind.as_sql()))
+                    .then_with(|| a.member_id.cmp(&b.member_id))
             });
             Ok(rows)
         })
@@ -17264,7 +18337,9 @@ impl PersistenceStore for MemoryPersistenceStore {
             let mut rows: Vec<PersistedGroupMember> = g
                 .multiroom_group_members
                 .iter()
-                .filter(|((_, did), _)| did == &id)
+                .filter(|((_, kind, did), _)| {
+                    *kind == PersistedGroupMemberKind::Device && did == &id
+                })
                 .map(|(_, v)| v.clone())
                 .collect();
             rows.sort_by(|a, b| {
@@ -21364,5 +22439,1402 @@ mod tests {
             result.is_err(),
             "INSERT with slot != 'wizard' should be refused by the migration's CHECK constraint, got {result:?}"
         );
+    }
+
+    // --- Group members: a device or a group, two levels deep ---------------
+
+    fn test_group(id: &str) -> PersistedGroup {
+        PersistedGroup {
+            group_id: id.to_string(),
+            display_name: id.to_string(),
+            created_at_ms: 1,
+            modified_at_ms: 1,
+            pinned_source_host: None,
+            leader_ms: DEFAULT_GROUP_LEADER_MS,
+        }
+    }
+
+    async fn kinds_of(
+        store: &dyn PersistenceStore,
+        group_id: &str,
+    ) -> Vec<(PersistedGroupMemberKind, String)> {
+        let mut rows: Vec<_> = store
+            .list_group_members(group_id)
+            .await
+            .expect("list members")
+            .into_iter()
+            .map(|m| (m.kind, m.member_id))
+            .collect();
+        rows.sort_by(|a, b| {
+            a.0.as_sql().cmp(b.0.as_sql()).then_with(|| a.1.cmp(&b.1))
+        });
+        rows
+    }
+
+    /// The group-member contract, written once and run against both
+    /// stores: the SQLite store and the in-memory store must agree.
+    async fn group_member_contract(store: &dyn PersistenceStore) {
+        use PersistedGroupMemberKind::{Device, Group};
+
+        for id in ["house", "ground", "first", "top", "x"] {
+            store.put_group(test_group(id)).await.expect("put group");
+        }
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "ground", "dev-a", 10,
+            ))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "ground", "dev-b", 11,
+            ))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "first", "dev-c", 12,
+            ))
+            .await
+            .unwrap();
+
+        // A group is a member of a group, and reads back as a group.
+        store
+            .put_group_member(PersistedGroupMember::group(
+                "house", "ground", 20,
+            ))
+            .await
+            .expect("group under group");
+        assert_eq!(
+            kinds_of(store, "house").await,
+            vec![(Group, "ground".to_string())],
+        );
+
+        // The inner group's own members are still devices.
+        assert_eq!(
+            kinds_of(store, "ground").await,
+            vec![(Device, "dev-a".to_string()), (Device, "dev-b".to_string())],
+        );
+
+        // Re-putting the same group member is idempotent: one row,
+        // timestamp replaced.
+        store
+            .put_group_member(PersistedGroupMember::group(
+                "house", "ground", 25,
+            ))
+            .await
+            .expect("idempotent re-put");
+        let rows = store.list_group_members("house").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].joined_at_ms, 25);
+
+        // A master may mix group and device members.
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "house", "dev-z", 30,
+            ))
+            .await
+            .expect("device beside a group");
+        assert_eq!(
+            kinds_of(store, "house").await,
+            vec![(Device, "dev-z".to_string()), (Group, "ground".to_string()),],
+        );
+
+        // A second group under the same master is two levels, fine.
+        store
+            .put_group_member(PersistedGroupMember::group("house", "first", 31))
+            .await
+            .expect("second group under the master");
+
+        // THIRD LEVEL, direction 1: giving a group that already holds
+        // a group (house) as a member of another group (top).
+        let err = store
+            .put_group_member(PersistedGroupMember::group("top", "house", 40))
+            .await
+            .expect_err("a group holding a group cannot be nested");
+        assert!(matches!(err, PersistenceError::Invalid(_)), "{err:?}");
+        assert!(
+            kinds_of(store, "top").await.is_empty(),
+            "the refused member must not be stored",
+        );
+
+        // THIRD LEVEL, direction 2: giving a group that is already
+        // inside a group (ground, inside house) a group member of
+        // its own (top).
+        let err = store
+            .put_group_member(PersistedGroupMember::group("ground", "top", 41))
+            .await
+            .expect_err("a nested group cannot take a group member");
+        assert!(matches!(err, PersistenceError::Invalid(_)), "{err:?}");
+        assert_eq!(
+            kinds_of(store, "ground").await,
+            vec![(Device, "dev-a".to_string()), (Device, "dev-b".to_string())],
+            "the refused member must not be stored",
+        );
+
+        // ONE PARENT: ground is already a member of house. A second
+        // parent (top) is refused, house keeps it, and top gets no
+        // row. top holds no group and sits inside none, and ground
+        // holds no group, so only the one-parent rule applies here.
+        let err = store
+            .put_group_member(PersistedGroupMember::group("top", "ground", 45))
+            .await
+            .expect_err("a group has one immediate parent");
+        assert!(matches!(err, PersistenceError::Invalid(_)), "{err:?}");
+        assert!(
+            kinds_of(store, "top").await.is_empty(),
+            "the second parent must not be stored",
+        );
+        assert_eq!(
+            kinds_of(store, "house").await,
+            vec![
+                (Device, "dev-z".to_string()),
+                (Group, "first".to_string()),
+                (Group, "ground".to_string()),
+            ],
+            "the first parent stays",
+        );
+        // The same parent again is not a second parent.
+        store
+            .put_group_member(PersistedGroupMember::group(
+                "house", "ground", 46,
+            ))
+            .await
+            .expect("re-put under the same parent");
+        // A device still belongs to more than one group.
+        store
+            .put_group_member(PersistedGroupMember::device("top", "dev-a", 47))
+            .await
+            .expect("a device may be in two groups");
+        assert_eq!(
+            store.list_groups_for_device("dev-a").await.unwrap().len(),
+            2
+        );
+        store.delete_group_member("top", "dev-a").await.unwrap();
+
+        // A group cannot contain itself, and unknown groups are
+        // refused on either side.
+        assert!(matches!(
+            store
+                .put_group_member(PersistedGroupMember::group("top", "top", 42))
+                .await,
+            Err(PersistenceError::Invalid(_))
+        ));
+        assert!(matches!(
+            store
+                .put_group_member(PersistedGroupMember::group(
+                    "top", "nope", 43
+                ))
+                .await,
+            Err(PersistenceError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .put_group_member(PersistedGroupMember::group(
+                    "nope", "top", 44
+                ))
+                .await,
+            Err(PersistenceError::NotFound(_))
+        ));
+
+        // A device and a group may share an id string: two rows, and
+        // each lookup and delete addresses its own kind only.
+        store
+            .put_group_member(PersistedGroupMember::device("top", "x", 50))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("top", "x", 51))
+            .await
+            .expect("group x under top");
+        assert_eq!(
+            kinds_of(store, "top").await,
+            vec![(Device, "x".to_string()), (Group, "x".to_string())],
+        );
+        let for_dev = store.list_groups_for_device("x").await.unwrap();
+        assert_eq!(for_dev.len(), 1);
+        assert_eq!(for_dev[0].kind, Device);
+        store.delete_group_member("top", "x").await.unwrap();
+        assert_eq!(
+            kinds_of(store, "top").await,
+            vec![(Group, "x".to_string())],
+            "delete_group_member removes the device row only",
+        );
+
+        // Deleting a group removes the rows that hold it as a member.
+        store.delete_group("first").await.unwrap();
+        assert_eq!(
+            kinds_of(store, "house").await,
+            vec![(Device, "dev-z".to_string()), (Group, "ground".to_string())],
+        );
+
+        // A device lookup never returns a group row.
+        assert!(
+            store
+                .list_groups_for_device("ground")
+                .await
+                .unwrap()
+                .is_empty(),
+            "a group id is not a device id",
+        );
+    }
+
+    /// Removing a group member: the contract, run on both stores.
+    async fn group_member_removal_contract(store: &dyn PersistenceStore) {
+        use PersistedGroupMemberKind::{Device, Group};
+
+        for id in ["house", "other", "ground", "first", "top"] {
+            store.put_group(test_group(id)).await.expect("put group");
+        }
+        for (g, d, t) in [("ground", "dev-a", 1), ("ground", "dev-b", 2)] {
+            store
+                .put_group_member(PersistedGroupMember::device(g, d, t))
+                .await
+                .unwrap();
+        }
+        store
+            .put_group_member(PersistedGroupMember::group("house", "ground", 3))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("house", "first", 4))
+            .await
+            .unwrap();
+        // A device row that shares the child group's id, in the same
+        // parent.
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "house", "ground", 5,
+            ))
+            .await
+            .unwrap();
+
+        // Removing under a parent that does not hold the group is a
+        // success and changes nothing.
+        store.delete_member_group("other", "ground").await.unwrap();
+        assert_eq!(
+            kinds_of(store, "house").await,
+            vec![
+                (Device, "ground".to_string()),
+                (Group, "first".to_string()),
+                (Group, "ground".to_string()),
+            ],
+        );
+
+        // The removal.
+        store.delete_member_group("house", "ground").await.unwrap();
+
+        // The old parent no longer lists the group; the device row
+        // that shares the id and the other group member stay.
+        assert_eq!(
+            kinds_of(store, "house").await,
+            vec![(Device, "ground".to_string()), (Group, "first".to_string())],
+        );
+        // The child group still exists, with its own members.
+        assert!(store.get_group("ground").await.unwrap().is_some());
+        assert_eq!(
+            kinds_of(store, "ground").await,
+            vec![(Device, "dev-a".to_string()), (Device, "dev-b".to_string())],
+        );
+
+        // Idempotent: an absent row, an unknown parent and an
+        // unknown member are all successes.
+        store.delete_member_group("house", "ground").await.unwrap();
+        store.delete_member_group("nope", "ground").await.unwrap();
+        store.delete_member_group("house", "nope").await.unwrap();
+        assert_eq!(kinds_of(store, "house").await.len(), 2);
+
+        // The child can be stored under a different parent.
+        store
+            .put_group_member(PersistedGroupMember::group("other", "ground", 6))
+            .await
+            .expect("the child takes a new parent");
+        assert_eq!(
+            kinds_of(store, "other").await,
+            vec![(Group, "ground".to_string())],
+        );
+
+        // Removing a group member does not remove a device row, even
+        // by the same call shape: the device "dev-a" in ground stays.
+        store.delete_member_group("ground", "dev-a").await.unwrap();
+        assert_eq!(
+            kinds_of(store, "ground").await,
+            vec![(Device, "dev-a".to_string()), (Device, "dev-b".to_string())],
+        );
+
+        // A group that still holds a group still cannot be placed
+        // under another group (house still holds first).
+        let err = store
+            .put_group_member(PersistedGroupMember::group("top", "house", 7))
+            .await
+            .expect_err("depth still stops at two");
+        assert!(matches!(err, PersistenceError::Invalid(_)), "{err:?}");
+        assert!(kinds_of(store, "top").await.is_empty());
+
+        // And the one-parent rule still holds: first stays under house.
+        let err = store
+            .put_group_member(PersistedGroupMember::group("top", "first", 8))
+            .await
+            .expect_err("a group has one immediate parent");
+        assert!(matches!(err, PersistenceError::Invalid(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn memory_group_member_removal_keeps_the_child_group() {
+        let store = MemoryPersistenceStore::new();
+        group_member_removal_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_group_member_removal_keeps_the_child_group() {
+        let (_dir, store) = open_temp();
+        group_member_removal_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn memory_group_member_is_a_device_or_a_group_two_levels_deep() {
+        let store = MemoryPersistenceStore::new();
+        group_member_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_group_member_is_a_device_or_a_group_two_levels_deep() {
+        let (_dir, store) = open_temp();
+        group_member_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_group_member_kinds_survive_reopen() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("evo.db");
+        {
+            let store =
+                SqlitePersistenceStore::open(path.clone()).expect("open");
+            for id in ["house", "ground"] {
+                store.put_group(test_group(id)).await.unwrap();
+            }
+            store
+                .put_group_member(PersistedGroupMember::device(
+                    "ground", "d", 1,
+                ))
+                .await
+                .unwrap();
+            store
+                .put_group_member(PersistedGroupMember::group(
+                    "house", "ground", 2,
+                ))
+                .await
+                .unwrap();
+        }
+        let store = SqlitePersistenceStore::open(path).expect("reopen");
+        let house = store.list_group_members("house").await.unwrap();
+        assert_eq!(house.len(), 1);
+        assert_eq!(house[0].kind, PersistedGroupMemberKind::Group);
+        let ground = store.list_group_members("ground").await.unwrap();
+        assert_eq!(ground.len(), 1);
+        assert_eq!(ground[0].kind, PersistedGroupMemberKind::Device);
+    }
+
+    #[tokio::test]
+    async fn sqlite_group_member_table_refuses_a_third_level_and_a_bad_kind() {
+        // The store's refusal is the contract; the table is the
+        // second line. A kind outside the vocabulary cannot be
+        // stored, and the refused third level left no row behind.
+        let (_dir, store) = open_temp();
+        for id in ["a", "b", "c"] {
+            store.put_group(test_group(id)).await.unwrap();
+        }
+        store
+            .put_group_member(PersistedGroupMember::group("a", "b", 1))
+            .await
+            .unwrap();
+        assert!(store
+            .put_group_member(PersistedGroupMember::group("b", "c", 2))
+            .await
+            .is_err());
+        let conn = Connection::open(store.path()).expect("side open");
+        let group_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM multiroom_group_members \
+                 WHERE member_kind = 'group'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(group_rows, 1, "the refused third level must not be stored");
+        let bad = conn.execute(
+            "INSERT INTO multiroom_group_members \
+             (group_id, member_kind, member_id, joined_at_ms) \
+             VALUES ('a', 'room', 'x', 1)",
+            [],
+        );
+        assert!(bad.is_err(), "member_kind CHECK must refuse 'room'");
+    }
+
+    #[tokio::test]
+    async fn sqlite_migration_045_keeps_every_existing_member_a_device() {
+        // Build a database at schema 44 with the pre-045 member
+        // table and rows, then open it: every row must come back a
+        // device with its id, group and timestamp unchanged.
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("evo.db");
+        {
+            let store =
+                SqlitePersistenceStore::open(path.clone()).expect("open");
+            store.put_group(test_group("g1")).await.unwrap();
+            store.put_group(test_group("g2")).await.unwrap();
+        }
+        {
+            let conn = Connection::open(&path).expect("side open");
+            conn.execute_batch(
+                "DROP TABLE multiroom_group_members;
+                 CREATE TABLE multiroom_group_members (
+                    group_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    joined_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (group_id, device_id),
+                    FOREIGN KEY (group_id)
+                        REFERENCES multiroom_groups(group_id)
+                        ON DELETE CASCADE
+                 ) STRICT, WITHOUT ROWID;
+                 CREATE INDEX idx_multiroom_group_members_device
+                    ON multiroom_group_members (device_id);
+                 INSERT INTO multiroom_group_members VALUES
+                    ('g1', 'dev-a', 100),
+                    ('g1', 'dev-b', 101),
+                    ('g2', 'dev-a', 102);
+                 DROP TABLE multiroom_member_delays;
+                 DELETE FROM schema_version WHERE version IN (45, 46);",
+            )
+            .expect("rebuild the schema-44 table");
+        }
+        let store =
+            SqlitePersistenceStore::open(path.clone()).expect("upgrade");
+        let g1 = store.list_group_members("g1").await.unwrap();
+        assert_eq!(
+            g1.iter()
+                .map(|m| (m.kind, m.member_id.as_str(), m.joined_at_ms))
+                .collect::<Vec<_>>(),
+            vec![
+                (PersistedGroupMemberKind::Device, "dev-a", 100),
+                (PersistedGroupMemberKind::Device, "dev-b", 101),
+            ],
+        );
+        let of_a = store.list_groups_for_device("dev-a").await.unwrap();
+        assert_eq!(of_a.len(), 2);
+        assert!(of_a
+            .iter()
+            .all(|m| m.kind == PersistedGroupMemberKind::Device));
+        let conn = Connection::open(&path).expect("side open");
+        assert_eq!(
+            current_schema_version(&conn).unwrap(),
+            SUPPORTED_SCHEMA_VERSION,
+        );
+        let ran_045: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_version WHERE version = 45",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ran_045, 1, "migration 045 must have run on the upgrade");
+        // The upgraded table takes a group member and enforces depth.
+        store
+            .put_group_member(PersistedGroupMember::group("g1", "g2", 200))
+            .await
+            .expect("group member after upgrade");
+    }
+
+    // --- Per-member delay: stored and read back ----------------------------
+
+    /// The per-member delay contract, run on both stores.
+    async fn member_delay_contract(store: &dyn PersistenceStore) {
+        use PersistedGroupMemberKind::{Device, Group};
+
+        for id in ["house", "ground"] {
+            store.put_group(test_group(id)).await.expect("put group");
+        }
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "ground", "dev-a", 1,
+            ))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("house", "ground", 2))
+            .await
+            .unwrap();
+        // A device that shares the child group's id string.
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "house", "ground", 3,
+            ))
+            .await
+            .unwrap();
+
+        // A missing delay for a current member reads 0.
+        assert_eq!(
+            store.member_delay("house", Group, "ground").await.unwrap(),
+            0
+        );
+        assert_eq!(
+            store.member_delay("ground", Device, "dev-a").await.unwrap(),
+            0
+        );
+
+        // The named membership must exist: NotFound, nothing stored.
+        for (g, k, m) in [
+            ("house", Device, "late"),
+            ("house", Group, "nope"),
+            ("nope", Device, "dev-a"),
+            ("house", Group, "dev-a"),
+        ] {
+            let err = store
+                .put_member_delay(g, k, m, 10)
+                .await
+                .expect_err("a non-member has no delay");
+            assert!(matches!(err, PersistenceError::NotFound(_)), "{err:?}");
+            assert!(matches!(
+                store.member_delay(g, k, m).await,
+                Err(PersistenceError::NotFound(_))
+            ));
+        }
+        store
+            .put_group_member(PersistedGroupMember::device("house", "late", 4))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Device, "late").await.unwrap(),
+            0,
+            "the refused put stored nothing",
+        );
+
+        // Out of range is Invalid and stores nothing.
+        for bad in [-1, 2001, i32::MIN, i32::MAX] {
+            let err = store
+                .put_member_delay("house", Device, "late", bad)
+                .await
+                .expect_err("out of range");
+            assert!(
+                matches!(err, PersistenceError::Invalid(_)),
+                "{bad}: {err:?}"
+            );
+        }
+        assert_eq!(
+            store.member_delay("house", Device, "late").await.unwrap(),
+            0
+        );
+
+        // The bounds are stored.
+        store
+            .put_member_delay("house", Device, "late", 2000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Device, "late").await.unwrap(),
+            2000
+        );
+        store
+            .put_member_delay("house", Device, "late", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Device, "late").await.unwrap(),
+            0
+        );
+
+        // A re-put replaces; an out-of-range re-put keeps the old value.
+        store
+            .put_member_delay("house", Device, "late", 300)
+            .await
+            .unwrap();
+        store
+            .put_member_delay("house", Device, "late", 450)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Device, "late").await.unwrap(),
+            450
+        );
+        assert!(store
+            .put_member_delay("house", Device, "late", 5000)
+            .await
+            .is_err());
+        assert_eq!(
+            store.member_delay("house", Device, "late").await.unwrap(),
+            450
+        );
+
+        // A device and a group sharing an id string have separate delays.
+        store
+            .put_member_delay("house", Group, "ground", 700)
+            .await
+            .unwrap();
+        store
+            .put_member_delay("house", Device, "ground", 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Group, "ground").await.unwrap(),
+            700
+        );
+        assert_eq!(
+            store.member_delay("house", Device, "ground").await.unwrap(),
+            50
+        );
+        store
+            .put_member_delay("ground", Device, "dev-a", 9)
+            .await
+            .unwrap();
+
+        // delete_group_member removes the device-kind delay only.
+        store.delete_group_member("house", "ground").await.unwrap();
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "house", "ground", 5,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Device, "ground").await.unwrap(),
+            0,
+            "the device delay did not outlive its membership",
+        );
+        assert_eq!(
+            store.member_delay("house", Group, "ground").await.unwrap(),
+            700,
+            "the group-kind delay is not the device's",
+        );
+
+        // delete_member_group removes the group-kind delay only; the
+        // child group and its members, and their delay, stay.
+        store
+            .put_member_delay("house", Device, "ground", 60)
+            .await
+            .unwrap();
+        store.delete_member_group("house", "ground").await.unwrap();
+        assert_eq!(
+            store.member_delay("house", Device, "ground").await.unwrap(),
+            60,
+            "removing a group member leaves the device delay that shares its id",
+        );
+        store
+            .put_group_member(PersistedGroupMember::group("house", "ground", 6))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Group, "ground").await.unwrap(),
+            0,
+            "the group delay did not outlive its membership",
+        );
+        assert!(store.get_group("ground").await.unwrap().is_some());
+        assert_eq!(
+            store.member_delay("ground", Device, "dev-a").await.unwrap(),
+            9
+        );
+
+        // Deleting a group removes its delay rows and the delay rows
+        // that name it as a member.
+        store
+            .put_member_delay("house", Group, "ground", 11)
+            .await
+            .unwrap();
+        store.delete_group("ground").await.unwrap();
+        store.put_group(test_group("ground")).await.unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("house", "ground", 7))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "ground", "dev-a", 8,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("house", Group, "ground").await.unwrap(),
+            0,
+            "a deleted group's delay as a member does not come back",
+        );
+        assert_eq!(
+            store.member_delay("ground", Device, "dev-a").await.unwrap(),
+            0,
+            "a deleted group's own delays do not come back",
+        );
+    }
+
+    // --- Moving a member group between parents -----------------------------
+
+    /// Every membership row of the named groups, sorted, so a
+    /// refusal can be compared with what was there before.
+    async fn member_rows(
+        store: &dyn PersistenceStore,
+        ids: &[&str],
+    ) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for id in ids {
+            for m in store.list_group_members(id).await.unwrap() {
+                out.push((m.group_id, format!("{:?}", m.kind), m.member_id));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    async fn modified_of(store: &dyn PersistenceStore, id: &str) -> u64 {
+        store.get_group(id).await.unwrap().unwrap().modified_at_ms
+    }
+
+    /// `old` holds the child `kid` (delay 300) and a device that
+    /// shares the child's id (delay 50). `new` is free. The child
+    /// has devices of its own.
+    async fn move_fixture(store: &dyn PersistenceStore) {
+        use PersistedGroupMemberKind::{Device, Group};
+        for id in ["old", "new", "kid", "third", "lone", "deep", "under"] {
+            store.put_group(test_group(id)).await.unwrap();
+        }
+        for (g, d) in [("old", "p"), ("old", "kid"), ("kid", "q"), ("new", "r")]
+        {
+            store
+                .put_group_member(PersistedGroupMember::device(g, d, 1))
+                .await
+                .unwrap();
+        }
+        store
+            .put_group_member(PersistedGroupMember::group("old", "kid", 2))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("deep", "under", 2))
+            .await
+            .unwrap();
+        store
+            .put_member_delay("old", Group, "kid", 300)
+            .await
+            .unwrap();
+        store
+            .put_member_delay("old", Device, "kid", 50)
+            .await
+            .unwrap();
+    }
+
+    /// The move contract, run on both stores.
+    async fn move_member_group_contract(store: &dyn PersistenceStore) {
+        use PersistedGroupMemberKind::{Device, Group};
+        move_fixture(store).await;
+        let ids = ["old", "new", "kid", "third", "lone", "deep", "under"];
+
+        // Refusals write nothing: rows, delays and times all stay.
+        let before = member_rows(store, &ids).await;
+        let mut times = Vec::new();
+        for id in ids {
+            times.push(modified_of(store, id).await);
+        }
+        // (case, source, destination, child, the refusal is NotFound)
+        let cases: Vec<(&str, &str, &str, &str, bool)> = vec![
+            ("same group on both sides", "old", "old", "kid", false),
+            ("unknown source", "ghost", "new", "kid", true),
+            ("unknown destination", "old", "ghost", "kid", true),
+            ("unknown child", "old", "new", "ghost", true),
+            ("child not in the source", "new", "third", "kid", false),
+            ("child in no group", "old", "new", "lone", false),
+            ("group is not its own member", "old", "kid", "kid", false),
+            (
+                "destination is a member of a group",
+                "old",
+                "under",
+                "kid",
+                false,
+            ),
+            ("child holds a group", "old", "new", "deep", false),
+        ];
+        for (name, from, to, child, not_found) in cases {
+            let err = store
+                .move_member_group(from, to, child, 99)
+                .await
+                .expect_err(name);
+            let kind_ok = if not_found {
+                matches!(err, PersistenceError::NotFound(_))
+            } else {
+                matches!(err, PersistenceError::Invalid(_))
+            };
+            assert!(kind_ok, "{name}: {err:?}");
+        }
+        assert_eq!(member_rows(store, &ids).await, before);
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(modified_of(store, id).await, times[i], "{id}");
+        }
+        assert_eq!(store.member_delay("old", Group, "kid").await.unwrap(), 300);
+        assert_eq!(store.member_delay("old", Device, "kid").await.unwrap(), 50);
+
+        // The move.
+        store
+            .move_member_group("old", "new", "kid", 99)
+            .await
+            .expect("move");
+        let old = kinds_of(store, "old").await;
+        let new = kinds_of(store, "new").await;
+        // On the destination, and only there.
+        assert!(new.contains(&(Group, "kid".to_string())));
+        assert!(!old.iter().any(|(k, _)| *k == Group));
+        let holders = {
+            let mut n = 0;
+            for id in ids {
+                n += store
+                    .list_group_members(id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m.kind == Group && m.member_id == "kid")
+                    .count();
+            }
+            n
+        };
+        assert_eq!(holders, 1, "the child is under one parent");
+        // The child stays, with its devices; the device that shares its
+        // id stays on the source with its own delay.
+        assert!(store.get_group("kid").await.unwrap().is_some());
+        assert!(kinds_of(store, "kid")
+            .await
+            .contains(&(Device, "q".to_string())));
+        assert!(old.contains(&(Device, "kid".to_string())));
+        assert_eq!(store.member_delay("old", Device, "kid").await.unwrap(), 50);
+        // The source's delay is gone and the destination reads 0.
+        assert!(matches!(
+            store.member_delay("old", Group, "kid").await,
+            Err(PersistenceError::NotFound(_))
+        ));
+        assert_eq!(store.member_delay("new", Group, "kid").await.unwrap(), 0);
+        // Both parents are touched, and nothing else.
+        assert_eq!(modified_of(store, "old").await, 99);
+        assert_eq!(modified_of(store, "new").await, 99);
+        for id in ["kid", "third", "lone", "deep", "under"] {
+            assert_eq!(modified_of(store, id).await, 1, "{id}");
+        }
+        // The delay the source dropped does not come back when the
+        // child is put under the source again by the plain calls.
+        store.delete_member_group("new", "kid").await.unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("old", "kid", 5))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.member_delay("old", Group, "kid").await.unwrap(),
+            0,
+            "the moved child's old delay was dropped, not parked"
+        );
+        store.delete_member_group("old", "kid").await.unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("new", "kid", 6))
+            .await
+            .unwrap();
+        // It cannot be moved from where it no longer is, and it can
+        // go back.
+        assert!(store
+            .move_member_group("old", "new", "kid", 100)
+            .await
+            .is_err());
+        store
+            .move_member_group("new", "old", "kid", 101)
+            .await
+            .expect("move back");
+        assert_eq!(store.member_delay("old", Group, "kid").await.unwrap(), 0);
+        assert!(!kinds_of(store, "new")
+            .await
+            .contains(&(Group, "kid".to_string())));
+    }
+
+    fn move_facts<'a>() -> GroupMoveAdmission<'a> {
+        GroupMoveAdmission {
+            from_group_id: "from",
+            to_group_id: "to",
+            child_group_id: "kid",
+            from_exists: true,
+            to_exists: true,
+            child_exists: true,
+            child_is_member_of_from: true,
+            child_has_group_members: false,
+            to_is_group_member: false,
+            child_has_parent_besides_from_and_to: false,
+        }
+    }
+
+    /// The move rule, fact by fact. The source's own membership is not
+    /// a second parent; a parent other than the source or destination
+    /// is.
+    #[test]
+    fn the_move_rule_refuses_each_broken_fact_and_only_those() {
+        assert!(check_group_move_admission(&move_facts()).is_ok());
+        let refused: Vec<(&str, GroupMoveAdmission<'_>, bool)> = vec![
+            (
+                "same group",
+                GroupMoveAdmission {
+                    to_group_id: "from",
+                    ..move_facts()
+                },
+                false,
+            ),
+            (
+                "unknown source",
+                GroupMoveAdmission {
+                    from_exists: false,
+                    ..move_facts()
+                },
+                true,
+            ),
+            (
+                "unknown destination",
+                GroupMoveAdmission {
+                    to_exists: false,
+                    ..move_facts()
+                },
+                true,
+            ),
+            (
+                "unknown child",
+                GroupMoveAdmission {
+                    child_exists: false,
+                    ..move_facts()
+                },
+                true,
+            ),
+            (
+                "child not in source",
+                GroupMoveAdmission {
+                    child_is_member_of_from: false,
+                    ..move_facts()
+                },
+                false,
+            ),
+            (
+                "child holds a group",
+                GroupMoveAdmission {
+                    child_has_group_members: true,
+                    ..move_facts()
+                },
+                false,
+            ),
+            (
+                "destination inside a group",
+                GroupMoveAdmission {
+                    to_is_group_member: true,
+                    ..move_facts()
+                },
+                false,
+            ),
+            (
+                "a third parent",
+                GroupMoveAdmission {
+                    child_has_parent_besides_from_and_to: true,
+                    ..move_facts()
+                },
+                false,
+            ),
+            (
+                "self",
+                GroupMoveAdmission {
+                    to_group_id: "kid",
+                    ..move_facts()
+                },
+                false,
+            ),
+        ];
+        for (name, facts, not_found) in refused {
+            let err = check_group_move_admission(&facts).expect_err(name);
+            let kind_ok = if not_found {
+                matches!(err, PersistenceError::NotFound(_))
+            } else {
+                matches!(err, PersistenceError::Invalid(_))
+            };
+            assert!(kind_ok, "{name}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_move_member_group_contract() {
+        let store = MemoryPersistenceStore::new();
+        move_member_group_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_move_member_group_contract() {
+        let (_dir, store) = open_temp();
+        move_member_group_contract(&store).await;
+    }
+
+    /// A failure inside the move leaves the child where it was: the
+    /// delete and the insert are one transaction.
+    #[tokio::test]
+    async fn sqlite_move_member_group_rolls_back_a_failed_move() {
+        let (_dir, store) = open_temp();
+        move_fixture(&store).await;
+        let ids = ["old", "new", "kid"];
+        let before = member_rows(&store, &ids).await;
+        let conn = Connection::open(store.path()).expect("side open");
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_arrival BEFORE INSERT ON \
+             multiroom_group_members WHEN NEW.group_id = 'new' \
+             AND NEW.member_kind = 'group' BEGIN \
+             SELECT RAISE(ABORT, 'arrival refused'); END;",
+        )
+        .unwrap();
+        assert!(store
+            .move_member_group("old", "new", "kid", 99)
+            .await
+            .is_err());
+        assert_eq!(member_rows(&store, &ids).await, before);
+        assert_eq!(
+            store
+                .member_delay("old", PersistedGroupMemberKind::Group, "kid")
+                .await
+                .unwrap(),
+            300
+        );
+        assert_eq!(modified_of(&store, "old").await, 1);
+        assert_eq!(modified_of(&store, "new").await, 1);
+    }
+
+    #[tokio::test]
+    async fn memory_member_delay_is_stored_and_read_back() {
+        let store = MemoryPersistenceStore::new();
+        member_delay_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_member_delay_is_stored_and_read_back() {
+        let (_dir, store) = open_temp();
+        member_delay_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_member_delay_table_pins_range_kind_and_cascade() {
+        let (_dir, store) = open_temp();
+        store.put_group(test_group("g")).await.unwrap();
+        store
+            .put_group_member(PersistedGroupMember::device("g", "d", 1))
+            .await
+            .unwrap();
+        store
+            .put_member_delay("g", PersistedGroupMemberKind::Device, "d", 40)
+            .await
+            .unwrap();
+        let conn = Connection::open(store.path()).expect("side open");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for bad in [-1, 2001] {
+            let r = conn.execute(
+                "INSERT INTO multiroom_member_delays \
+                 (group_id, member_kind, member_id, delay_ms) \
+                 VALUES ('g', 'device', 'x', ?1)",
+                [bad],
+            );
+            assert!(r.is_err(), "CHECK must refuse {bad}");
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO multiroom_member_delays \
+                 (group_id, member_kind, member_id, delay_ms) \
+                 VALUES ('g', 'room', 'x', 1)",
+                [],
+            )
+            .is_err(),
+            "CHECK must refuse a kind outside the vocabulary",
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO multiroom_member_delays \
+                 (group_id, member_kind, member_id, delay_ms) \
+                 VALUES ('no-such-group', 'device', 'x', 1)",
+                [],
+            )
+            .is_err(),
+            "group_id must reference a group",
+        );
+        // The group's delete cascades to its delay rows.
+        store.delete_group("g").await.unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM multiroom_member_delays",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "deleting the group removes its delay rows");
+    }
+
+    #[tokio::test]
+    async fn sqlite_migration_046_adds_delays_and_keeps_members_at_zero() {
+        // A schema-45 database: members exist, no delay table.
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("evo.db");
+        {
+            let store =
+                SqlitePersistenceStore::open(path.clone()).expect("open");
+            store.put_group(test_group("g")).await.unwrap();
+            store
+                .put_group_member(PersistedGroupMember::device("g", "d", 1))
+                .await
+                .unwrap();
+        }
+        {
+            let conn = Connection::open(&path).expect("side open");
+            conn.execute_batch(
+                "DROP TABLE multiroom_member_delays;
+                 DELETE FROM schema_version WHERE version = 46;",
+            )
+            .unwrap();
+            assert_eq!(current_schema_version(&conn).unwrap(), 45);
+        }
+        let store =
+            SqlitePersistenceStore::open(path.clone()).expect("upgrade");
+        assert_eq!(
+            store
+                .member_delay("g", PersistedGroupMemberKind::Device, "d")
+                .await
+                .unwrap(),
+            0,
+        );
+        store
+            .put_member_delay("g", PersistedGroupMemberKind::Device, "d", 120)
+            .await
+            .unwrap();
+        let conn = Connection::open(&path).expect("side open");
+        assert_eq!(
+            current_schema_version(&conn).unwrap(),
+            SCHEMA_VERSION_MEMBER_DELAYS,
+        );
+    }
+
+    // --- Clock shape: chosen from a distinct device count ------------------
+
+    async fn add_devices(
+        store: &dyn PersistenceStore,
+        group_id: &str,
+        range: std::ops::Range<usize>,
+    ) {
+        for i in range {
+            store
+                .put_group_member(PersistedGroupMember::device(
+                    group_id,
+                    format!("dev-{i:03}"),
+                    i as u64,
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn topo(store: &dyn PersistenceStore, g: &str) -> GroupClockTopology {
+        store.group_clock_topology(g).await.expect("topology")
+    }
+
+    /// The clock-shape contract, run on both stores.
+    async fn group_clock_topology_contract(store: &dyn PersistenceStore) {
+        use GroupClockTopology::{FlatFanout, TwoHop};
+
+        for id in ["empty", "g30", "g31", "master", "sub1", "sub2", "m2"] {
+            store.put_group(test_group(id)).await.expect("put group");
+        }
+
+        // An unknown group is NotFound.
+        assert!(matches!(
+            store.group_clock_topology("nope").await,
+            Err(PersistenceError::NotFound(_))
+        ));
+
+        // Zero devices is flat fanout.
+        assert_eq!(topo(store, "empty").await, FlatFanout);
+
+        // The boundary on a flat group: thirty is flat, thirty-one is
+        // two-hop.
+        add_devices(store, "g30", 0..30).await;
+        assert_eq!(topo(store, "g30").await, FlatFanout, "thirty is flat");
+        add_devices(store, "g31", 0..31).await;
+        assert_eq!(topo(store, "g31").await, TwoHop, "thirty-one is two-hop");
+        // Removing one device from thirty-one returns it to flat.
+        store.delete_group_member("g31", "dev-030").await.unwrap();
+        assert_eq!(topo(store, "g31").await, FlatFanout);
+
+        // A subgroup's devices count. master 10 + sub1 10 + sub2 10 = 30.
+        add_devices(store, "master", 0..10).await;
+        add_devices(store, "sub1", 10..20).await;
+        add_devices(store, "sub2", 20..30).await;
+        store
+            .put_group_member(PersistedGroupMember::group(
+                "master", "sub1", 100,
+            ))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group(
+                "master", "sub2", 101,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            topo(store, "master").await,
+            FlatFanout,
+            "thirty across a master and its subgroups is flat",
+        );
+        // One more device in a subgroup makes thirty-one: the master's
+        // own count is still 10, so only the subgroup's device tips it.
+        add_devices(store, "sub2", 30..31).await;
+        assert_eq!(
+            topo(store, "master").await,
+            TwoHop,
+            "a subgroup's device is in the count",
+        );
+        // The subgroup on its own is still small.
+        assert_eq!(topo(store, "sub2").await, FlatFanout);
+
+        // A group id is not a device: thirty devices plus an empty
+        // subgroup is still thirty.
+        store.put_group(test_group("emptysub")).await.unwrap();
+        add_devices(store, "m2", 0..30).await;
+        store
+            .put_group_member(PersistedGroupMember::group(
+                "m2", "emptysub", 200,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            topo(store, "m2").await,
+            FlatFanout,
+            "the subgroup id is not counted as a device",
+        );
+        // A device whose id equals a group id is still a device and counts.
+        store
+            .put_group_member(PersistedGroupMember::device(
+                "m2", "emptysub", 201,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            topo(store, "m2").await,
+            TwoHop,
+            "thirty-one distinct devices"
+        );
+
+        // A device named twice counts once: 20 own + 20 in the subgroup,
+        // 10 of them the same, is 30 distinct.
+        for id in ["dup", "dupsub"] {
+            store.put_group(test_group(id)).await.unwrap();
+        }
+        add_devices(store, "dup", 0..20).await;
+        add_devices(store, "dupsub", 10..30).await;
+        store
+            .put_group_member(PersistedGroupMember::group("dup", "dupsub", 300))
+            .await
+            .unwrap();
+        assert_eq!(
+            topo(store, "dup").await,
+            FlatFanout,
+            "an overlapping device counts once",
+        );
+        add_devices(store, "dupsub", 30..31).await;
+        assert_eq!(topo(store, "dup").await, TwoHop, "thirty-one distinct");
+
+        // The same device in two subgroups counts once.
+        for id in ["two", "twoa", "twob"] {
+            store.put_group(test_group(id)).await.unwrap();
+        }
+        add_devices(store, "twoa", 0..20).await;
+        add_devices(store, "twob", 0..20).await;
+        store
+            .put_group_member(PersistedGroupMember::group("two", "twoa", 400))
+            .await
+            .unwrap();
+        store
+            .put_group_member(PersistedGroupMember::group("two", "twob", 401))
+            .await
+            .unwrap();
+        assert_eq!(topo(store, "two").await, FlatFanout);
+    }
+
+    /// The count does not walk past the second level. The store
+    /// refuses to build a third level, so the row is placed beneath
+    /// it by `inject`, and the count must still stop at two.
+    async fn clock_topology_stops_at_two_levels(
+        store: &dyn PersistenceStore,
+        inject: impl std::future::Future<Output = ()>,
+    ) {
+        for id in ["m", "x", "l"] {
+            store.put_group(test_group(id)).await.unwrap();
+        }
+        add_devices(store, "m", 0..1).await;
+        add_devices(store, "l", 100..136).await;
+        store
+            .put_group_member(PersistedGroupMember::group("m", "x", 1))
+            .await
+            .unwrap();
+        // x -> l is a third level; the store refuses it.
+        assert!(store
+            .put_group_member(PersistedGroupMember::group("x", "l", 2))
+            .await
+            .is_err());
+        inject.await;
+        assert_eq!(
+            store.list_group_members("x").await.unwrap().len(),
+            1,
+            "the third-level row is in place",
+        );
+        assert_eq!(
+            store.group_clock_topology("m").await.unwrap(),
+            GroupClockTopology::FlatFanout,
+            "thirty-six devices two levels below are not counted",
+        );
+    }
+
+    #[test]
+    fn clock_topology_chooser_pins_the_threshold() {
+        assert_eq!(FLAT_FANOUT_MAX_DEVICES, 30);
+        assert_eq!(select_clock_topology(0), GroupClockTopology::FlatFanout);
+        assert_eq!(select_clock_topology(30), GroupClockTopology::FlatFanout);
+        assert_eq!(select_clock_topology(31), GroupClockTopology::TwoHop);
+        assert_eq!(select_clock_topology(1000), GroupClockTopology::TwoHop);
+    }
+
+    #[tokio::test]
+    async fn memory_group_clock_topology_follows_the_device_count() {
+        let store = MemoryPersistenceStore::new();
+        group_clock_topology_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_group_clock_topology_follows_the_device_count() {
+        let (_dir, store) = open_temp();
+        group_clock_topology_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn memory_group_clock_topology_stops_at_two_levels() {
+        let store = MemoryPersistenceStore::new();
+        clock_topology_stops_at_two_levels(&store, async {
+            store.inner.lock().await.multiroom_group_members.insert(
+                (
+                    "x".to_string(),
+                    PersistedGroupMemberKind::Group,
+                    "l".to_string(),
+                ),
+                PersistedGroupMember::group("x", "l", 2),
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_group_clock_topology_stops_at_two_levels() {
+        let (_dir, store) = open_temp();
+        let path = store.path().to_path_buf();
+        clock_topology_stops_at_two_levels(&store, async move {
+            let conn = Connection::open(path).expect("side open");
+            conn.execute(
+                "INSERT INTO multiroom_group_members \
+                 (group_id, member_kind, member_id, joined_at_ms) \
+                 VALUES ('x', 'group', 'l', 2)",
+                [],
+            )
+            .unwrap();
+        })
+        .await;
     }
 }

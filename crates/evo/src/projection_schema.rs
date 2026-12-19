@@ -569,6 +569,26 @@ pub fn canonical_schema() -> Vec<WireOp> {
         "multiroom",
         "Remove a member device from a multi-room group.",
     );
+    s.write(
+        "add_member_group",
+        "multiroom",
+        "Add a group to a multi-room group as a member group.",
+    );
+    s.write(
+        "remove_member_group",
+        "multiroom",
+        "Release a member group from a multi-room group.",
+    );
+    s.write(
+        "move_member_group",
+        "multiroom",
+        "Move a member group from one parent group to another.",
+    );
+    s.write(
+        "set_member_delay",
+        "multiroom",
+        "Set the delay of one member of a multi-room group.",
+    );
     s.read("get_group", "multiroom", "Read one multi-room group by id.");
     s.read(
         "list_groups",
@@ -1233,7 +1253,7 @@ mod tests {
     /// `schema_count_matches_client_request_variant_count` test
     /// asserts the schema matches; bumping the enum and not
     /// bumping this number flags a missing schema entry.
-    const EXPECTED_SCHEMA_COUNT: usize = 180;
+    const EXPECTED_SCHEMA_COUNT: usize = 184;
 
     #[test]
     fn schema_count_matches_client_request_variant_count() {

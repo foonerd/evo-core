@@ -57,8 +57,9 @@ use tokio::task::JoinHandle;
 
 use evo_primitives::DeviceId;
 
-use crate::groups::GroupStore;
+use crate::groups::{Group, GroupStore};
 use crate::happenings::{Happening, HappeningBus};
+use crate::persistence::GroupClockTopology;
 
 /// Quality classification of one group's clock-sync state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,9 +267,14 @@ impl ClockSyncRuntime {
     /// public seam protocol implementations write through.
     ///
     /// `at_ms` is the wall-clock timestamp the sample was
-    /// taken. Samples whose `source_host_device_id` does not
-    /// match the currently-elected source-host are dropped
-    /// (a stale measurement after a failover).
+    /// taken. A sample is kept only when it names the peer this
+    /// device syncs to; any other sample is dropped (a stale
+    /// measurement after a failover, or a sample against the
+    /// wrong hop). The peer is the elected source-host, except
+    /// that a device in a member group of a two-hop parent, and not
+    /// that member group's effective leader, syncs to that
+    /// leader. `source_host_device_id` is the peer the sample was
+    /// measured against.
     pub async fn record_sync_sample(
         &self,
         group_id: &str,
@@ -277,6 +283,17 @@ impl ClockSyncRuntime {
         uncertainty_ms: u32,
         at_ms: u64,
     ) {
+        {
+            let g = self.inner.lock().await;
+            match g.states.get(group_id) {
+                Some(state) if !state.is_local_host => {}
+                _ => return,
+            }
+        }
+        // The shape and the subgroup leader are read before the
+        // state lock is taken again, so the group store is never
+        // awaited under it.
+        let (shape, subgroup_leader) = self.sync_hop(group_id).await;
         let happening = {
             let mut g = self.inner.lock().await;
             let Some(state) = g.states.get_mut(group_id) else {
@@ -285,11 +302,11 @@ impl ClockSyncRuntime {
             if state.is_local_host {
                 return;
             }
-            if state
-                .source_host_device_id
-                .as_deref()
-                .is_none_or(|cur| cur != source_host_device_id)
-            {
+            let Some(host) = state.source_host_device_id.as_deref() else {
+                return;
+            };
+            let peer = sync_peer(shape, host, subgroup_leader.as_deref());
+            if peer != source_host_device_id {
                 return;
             }
             let prior_quality = state.quality;
@@ -316,6 +333,61 @@ impl ClockSyncRuntime {
         };
         if let Some(h) = happening {
             self.emit(h).await;
+        }
+    }
+
+    /// The peer a sync probe for `group_id` is sent to: the same peer
+    /// [`Self::record_sync_sample`] keeps a sample for, so a probe and
+    /// the sample it yields name one device. `None` when the group has
+    /// no state, when this node is its source-host (it probes nobody),
+    /// or when no source-host is elected.
+    pub async fn sync_peer_for(&self, group_id: &str) -> Option<String> {
+        {
+            let g = self.inner.lock().await;
+            let state = g.states.get(group_id)?;
+            if state.is_local_host || state.source_host_device_id.is_none() {
+                return None;
+            }
+        }
+        let (shape, subgroup_leader) = self.sync_hop(group_id).await;
+        let g = self.inner.lock().await;
+        let state = g.states.get(group_id)?;
+        if state.is_local_host {
+            return None;
+        }
+        let host = state.source_host_device_id.as_deref()?;
+        Some(sync_peer(shape, host, subgroup_leader.as_deref()).to_string())
+    }
+
+    /// The clock shape and the subgroup leader that decide which
+    /// peer a sample for `group_id` must name, read from the groups
+    /// the store holds. A group-store read that fails names no
+    /// subgroup: the peer stays the elected source-host.
+    async fn sync_hop(
+        &self,
+        group_id: &str,
+    ) -> (GroupClockTopology, Option<String>) {
+        match self.group_store.list().await {
+            Ok(groups) => {
+                let (shape, leader) = subgroup_leader_for(
+                    &groups,
+                    group_id,
+                    &self.local_device_id.0,
+                );
+                (shape, leader.map(str::to_string))
+            }
+            Err(e) => {
+                // LOGGING.md §2: warn (recoverable anomaly - the group
+                // store could not be read, so the peer falls back to the
+                // elected source-host, which is the flat shape).
+                tracing::warn!(
+                    error = %e,
+                    group_id = %group_id,
+                    "clock sync: group store list failed; sample peer is \
+                     the elected source-host"
+                );
+                (GroupClockTopology::FlatFanout, None)
+            }
         }
     }
 
@@ -507,6 +579,57 @@ impl ClockSyncRuntime {
     }
 }
 
+/// The one choice of the peer a device syncs to. `shape` is the
+/// clock shape of the group that carries the device, `source_host` is
+/// the elected source-host, and `subgroup_leader` is the effective
+/// leader of the member group the device is in, or `None` when the
+/// device has no leader to sync to (it is that leader, it is a direct
+/// member of the top group, or the leader cannot be named).
+///
+/// A flat shape always syncs to the source-host. A two-hop shape syncs
+/// to the subgroup leader when there is one, and to the source-host
+/// otherwise.
+pub(crate) fn sync_peer<'a>(
+    shape: GroupClockTopology,
+    source_host: &'a str,
+    subgroup_leader: Option<&'a str>,
+) -> &'a str {
+    match (shape, subgroup_leader) {
+        (GroupClockTopology::TwoHop, Some(leader)) => leader,
+        _ => source_host,
+    }
+}
+
+/// Read the shape and the subgroup leader for `local` in `group_id`
+/// from the groups at hand.
+///
+/// The shape is the sole parent's `clock_topology` when `group_id` is a
+/// member group of exactly one group, and the group's own shape when it
+/// has no parent. The leader is the group's `effective_leader`, named
+/// only when exactly one parent holds the group, `local` is a device
+/// member of it, and `local` is not that leader. Two parents name no
+/// leader, and neither does a group with no effective leader.
+pub(crate) fn subgroup_leader_for<'a>(
+    groups: &'a [Group],
+    group_id: &str,
+    local: &str,
+) -> (GroupClockTopology, Option<&'a str>) {
+    let own = groups.iter().find(|g| g.group_id.as_str() == group_id);
+    let own_shape =
+        own.map_or(GroupClockTopology::FlatFanout, |g| g.clock_topology);
+    let mut parents = groups
+        .iter()
+        .filter(|g| g.member_groups.iter().any(|m| m == group_id));
+    let (Some(parent), None) = (parents.next(), parents.next()) else {
+        return (own_shape, None);
+    };
+    let leader = own
+        .filter(|g| g.members.iter().any(|m| m == local))
+        .and_then(|g| g.effective_leader.as_deref())
+        .filter(|leader| *leader != local);
+    (parent.clock_topology, leader)
+}
+
 fn serialise_quality(q: SyncQuality) -> String {
     match q {
         SyncQuality::Unknown => "unknown".to_string(),
@@ -692,5 +815,406 @@ mod tests {
         assert_eq!(state.uncertainty_ms, 0);
         assert_eq!(state.last_sync_at_ms, 0);
         assert_eq!(state.source_host_device_id.as_deref(), Some("remote-b"));
+    }
+
+    // ---- the peer a device syncs to ----
+
+    use crate::groups::GroupId;
+
+    fn group(id: &str, members: &[&str], member_groups: &[&str]) -> Group {
+        Group {
+            group_id: GroupId(id.to_string()),
+            display_name: id.to_string(),
+            members: members.iter().map(|m| m.to_string()).collect(),
+            created_at_ms: 0,
+            modified_at_ms: 0,
+            pinned_source_host: None,
+            effective_leader: members.iter().min().map(|m| m.to_string()),
+            leader_ms: 200,
+            member_groups: member_groups
+                .iter()
+                .map(|m| m.to_string())
+                .collect(),
+            clock_topology: GroupClockTopology::FlatFanout,
+            member_delays: Vec::new(),
+        }
+    }
+
+    fn with_shape(mut g: Group, shape: GroupClockTopology) -> Group {
+        g.clock_topology = shape;
+        g
+    }
+
+    #[test]
+    fn flat_fanout_always_names_the_source_host() {
+        for leader in [None, Some("lead")] {
+            assert_eq!(
+                sync_peer(GroupClockTopology::FlatFanout, "host", leader),
+                "host"
+            );
+        }
+    }
+
+    #[test]
+    fn two_hop_names_the_leader_when_there_is_one() {
+        assert_eq!(
+            sync_peer(GroupClockTopology::TwoHop, "host", Some("lead")),
+            "lead"
+        );
+    }
+
+    #[test]
+    fn two_hop_without_a_leader_names_the_source_host() {
+        assert_eq!(sync_peer(GroupClockTopology::TwoHop, "host", None), "host");
+    }
+
+    #[test]
+    fn a_member_of_a_subgroup_under_a_two_hop_parent_reads_its_leader() {
+        let groups = vec![
+            with_shape(
+                group("top", &["t1"], &["sub"]),
+                GroupClockTopology::TwoHop,
+            ),
+            group("sub", &["a-lead", "me"], &[]),
+        ];
+        assert_eq!(
+            subgroup_leader_for(&groups, "sub", "me"),
+            (GroupClockTopology::TwoHop, Some("a-lead"))
+        );
+    }
+
+    #[test]
+    fn the_subgroup_leader_names_no_leader() {
+        let groups = vec![
+            with_shape(
+                group("top", &["t1"], &["sub"]),
+                GroupClockTopology::TwoHop,
+            ),
+            group("sub", &["a-lead", "me"], &[]),
+        ];
+        assert_eq!(
+            subgroup_leader_for(&groups, "sub", "a-lead"),
+            (GroupClockTopology::TwoHop, None)
+        );
+    }
+
+    #[test]
+    fn a_direct_member_of_the_top_group_names_no_leader() {
+        let groups = vec![
+            with_shape(
+                group("top", &["t1", "me"], &["sub"]),
+                GroupClockTopology::TwoHop,
+            ),
+            group("sub", &["a-lead"], &[]),
+        ];
+        assert_eq!(
+            subgroup_leader_for(&groups, "top", "me"),
+            (GroupClockTopology::TwoHop, None)
+        );
+    }
+
+    #[test]
+    fn two_parents_name_no_leader() {
+        let groups = vec![
+            with_shape(
+                group("top-a", &["t1"], &["sub"]),
+                GroupClockTopology::TwoHop,
+            ),
+            with_shape(
+                group("top-b", &["t2"], &["sub"]),
+                GroupClockTopology::TwoHop,
+            ),
+            group("sub", &["a-lead", "me"], &[]),
+        ];
+        assert_eq!(subgroup_leader_for(&groups, "sub", "me").1, None);
+    }
+
+    #[test]
+    fn a_subgroup_with_no_effective_leader_names_none() {
+        let mut sub = group("sub", &["a-lead", "me"], &[]);
+        sub.effective_leader = None;
+        let groups = vec![
+            with_shape(
+                group("top", &["t1"], &["sub"]),
+                GroupClockTopology::TwoHop,
+            ),
+            sub,
+        ];
+        assert_eq!(subgroup_leader_for(&groups, "sub", "me").1, None);
+    }
+
+    #[test]
+    fn a_device_outside_the_subgroup_names_no_leader() {
+        let groups = vec![
+            with_shape(
+                group("top", &["t1"], &["sub"]),
+                GroupClockTopology::TwoHop,
+            ),
+            group("sub", &["a-lead", "b"], &[]),
+        ];
+        assert_eq!(subgroup_leader_for(&groups, "sub", "me").1, None);
+    }
+
+    #[test]
+    fn the_shape_is_the_parents_when_there_is_one_parent() {
+        // The subgroup's own record says two-hop and the parent's says
+        // flat: the parent's is the one read.
+        let groups = vec![
+            group("top", &["t1"], &["sub"]),
+            with_shape(
+                group("sub", &["a-lead", "me"], &[]),
+                GroupClockTopology::TwoHop,
+            ),
+        ];
+        assert_eq!(
+            subgroup_leader_for(&groups, "sub", "me").0,
+            GroupClockTopology::FlatFanout
+        );
+    }
+
+    #[test]
+    fn the_shape_is_the_groups_own_when_there_is_no_parent() {
+        let groups = vec![with_shape(
+            group("solo", &["a", "me"], &[]),
+            GroupClockTopology::TwoHop,
+        )];
+        assert_eq!(
+            subgroup_leader_for(&groups, "solo", "me"),
+            (GroupClockTopology::TwoHop, None)
+        );
+        assert_eq!(
+            subgroup_leader_for(&groups, "gone", "me"),
+            (GroupClockTopology::FlatFanout, None)
+        );
+    }
+
+    /// A runtime that shares its group store with the test.
+    fn build_runtime_with_store(
+        local_id: &str,
+    ) -> (Arc<ClockSyncRuntime>, Arc<GroupStore>) {
+        let persistence: Arc<dyn PersistenceStore> =
+            Arc::new(MemoryPersistenceStore::default());
+        let bus = Arc::new(HappeningBus::with_capacity(64));
+        let groups = Arc::new(GroupStore::new(
+            Arc::clone(&persistence),
+            Arc::clone(&bus),
+        ));
+        let runtime = Arc::new(ClockSyncRuntime::new(
+            bus,
+            Arc::clone(&groups),
+            DeviceId(local_id.to_string()),
+            ClockSyncConfig::default(),
+        ));
+        (runtime, groups)
+    }
+
+    /// A top group of `top_devices` devices holding one subgroup of the
+    /// named devices. Returns (top id, subgroup id).
+    async fn top_with_subgroup(
+        store: &GroupStore,
+        top_devices: usize,
+        sub_devices: &[&str],
+    ) -> (String, String) {
+        let tops: Vec<String> =
+            (0..top_devices).map(|i| format!("t{i:02}")).collect();
+        let top = store.create("Top", &tops).await.unwrap();
+        let subs: Vec<String> =
+            sub_devices.iter().map(|d| d.to_string()).collect();
+        let sub = store.create("Sub", &subs).await.unwrap();
+        store
+            .add_member_group(top.group_id.as_str(), sub.group_id.as_str())
+            .await
+            .unwrap();
+        (top.group_id.0.clone(), sub.group_id.0.clone())
+    }
+
+    /// Feed one sample naming `peer` and say whether it was kept.
+    async fn sample_kept(
+        runtime: &ClockSyncRuntime,
+        group_id: &str,
+        peer: &str,
+    ) -> bool {
+        runtime
+            .record_sync_sample(group_id, peer, 7, 1, 1_000)
+            .await;
+        runtime.get(group_id).await.unwrap().quality == SyncQuality::Locked
+    }
+
+    #[tokio::test]
+    async fn flat_fanout_keeps_only_the_source_host() {
+        let (runtime, store) = build_runtime_with_store("me");
+        let (_, sub) = top_with_subgroup(&store, 3, &["a-lead", "me"]).await;
+        runtime
+            .apply_source_host_election(&sub, "Sub", Some("host"))
+            .await;
+        // A flat parent: the leader's sample is the wrong peer.
+        assert!(!sample_kept(&runtime, &sub, "a-lead").await);
+        assert!(!sample_kept(&runtime, &sub, "stranger").await);
+        assert!(sample_kept(&runtime, &sub, "host").await);
+    }
+
+    #[tokio::test]
+    async fn a_two_hop_member_keeps_only_its_leader() {
+        let (runtime, store) = build_runtime_with_store("me");
+        let (top, sub) = top_with_subgroup(&store, 30, &["a-lead", "me"]).await;
+        assert_eq!(
+            store.get(&top).await.unwrap().unwrap().clock_topology,
+            GroupClockTopology::TwoHop
+        );
+        runtime
+            .apply_source_host_election(&sub, "Sub", Some("host"))
+            .await;
+        assert!(!sample_kept(&runtime, &sub, "host").await);
+        assert!(!sample_kept(&runtime, &sub, "stranger").await);
+        assert!(sample_kept(&runtime, &sub, "a-lead").await);
+        let state = runtime.get(&sub).await.unwrap();
+        assert_eq!(state.offset_ms, 7);
+    }
+
+    #[tokio::test]
+    async fn a_two_hop_leader_keeps_only_the_source_host() {
+        let (runtime, store) = build_runtime_with_store("a-lead");
+        let (_, sub) = top_with_subgroup(&store, 30, &["a-lead", "me"]).await;
+        runtime
+            .apply_source_host_election(&sub, "Sub", Some("host"))
+            .await;
+        assert!(!sample_kept(&runtime, &sub, "me").await);
+        assert!(!sample_kept(&runtime, &sub, "stranger").await);
+        assert!(sample_kept(&runtime, &sub, "host").await);
+    }
+
+    #[tokio::test]
+    async fn a_direct_member_of_a_two_hop_top_group_keeps_only_the_source_host()
+    {
+        let (runtime, store) = build_runtime_with_store("t05");
+        let (top, _) = top_with_subgroup(&store, 30, &["a-lead", "me"]).await;
+        runtime
+            .apply_source_host_election(&top, "Top", Some("t00"))
+            .await;
+        assert!(!sample_kept(&runtime, &top, "a-lead").await);
+        assert!(sample_kept(&runtime, &top, "t00").await);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_sample_leaves_the_state_as_it_was() {
+        let (runtime, store) = build_runtime_with_store("me");
+        let (_, sub) = top_with_subgroup(&store, 30, &["a-lead", "me"]).await;
+        runtime
+            .apply_source_host_election(&sub, "Sub", Some("host"))
+            .await;
+        assert!(sample_kept(&runtime, &sub, "a-lead").await);
+        runtime.record_sync_sample(&sub, "host", 99, 9, 2_000).await;
+        let state = runtime.get(&sub).await.unwrap();
+        assert_eq!(state.offset_ms, 7);
+        assert_eq!(state.uncertainty_ms, 1);
+        assert_eq!(state.last_sync_at_ms, 1_000);
+    }
+
+    /// The record_sync_sample rustdoc: a sample is kept only for the
+    /// peer the device syncs to. Wrapped comment lines are read as one
+    /// sentence.
+    #[test]
+    fn the_sample_doc_names_the_peer_and_not_only_the_host() {
+        let flat = include_str!("clock_sync.rs")
+            .lines()
+            .map(|l| {
+                l.trim_start()
+                    .trim_start_matches("///")
+                    .trim_start_matches("//!")
+                    .trim_start_matches("//")
+                    .trim()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        // Built from parts so this test's own source cannot satisfy,
+        // or trip, the check on this file.
+        let kept = [
+            "a", "sample", "is", "kept", "only", "when", "it", "names", "the",
+            "peer", "this", "device", "syncs", "to",
+        ]
+        .join(" ");
+        let stale = [
+            "samples",
+            "whose",
+            "`source_host_device_id`",
+            "does",
+            "not",
+            "match",
+            "the",
+            "currently-elected",
+            "source-host",
+            "are",
+            "dropped",
+        ]
+        .join(" ");
+        let leader = [
+            "syncs",
+            "to",
+            "that",
+            "leader.",
+            "`source_host_device_id`",
+            "is",
+            "the",
+            "peer",
+            "the",
+            "sample",
+            "was",
+            "measured",
+            "against",
+        ]
+        .join(" ");
+        assert_eq!(flat.matches(&kept).count(), 1);
+        assert!(!flat.contains(&stale));
+        assert!(flat.contains(&leader));
+    }
+
+    // ---- the peer a probe is sent to ----
+
+    #[tokio::test]
+    async fn the_probe_peer_is_the_peer_a_sample_is_kept_for() {
+        // (local device, top devices, group read, host, expected peer)
+        let cases: [(&str, usize, bool, &str, &str); 4] = [
+            // A flat parent: the source host.
+            ("me", 3, true, "host", "host"),
+            // A two-hop member: its subgroup leader.
+            ("me", 30, true, "host", "a-lead"),
+            // A two-hop leader: the source host.
+            ("a-lead", 30, true, "host", "host"),
+            // A direct member of a two-hop top group: the source host.
+            ("t05", 30, false, "t00", "t00"),
+        ];
+        for (local, top_devices, read_sub, host, expected) in cases {
+            let (runtime, store) = build_runtime_with_store(local);
+            let (top, sub) =
+                top_with_subgroup(&store, top_devices, &["a-lead", "me"]).await;
+            let group = if read_sub { sub } else { top };
+            runtime
+                .apply_source_host_election(&group, "G", Some(host))
+                .await;
+            let peer = runtime.sync_peer_for(&group).await;
+            assert_eq!(peer.as_deref(), Some(expected), "{local}/{host}");
+            // The sample for that peer is the one that is kept.
+            assert!(sample_kept(&runtime, &group, expected).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_probe_peer_without_a_remote_source_host() {
+        let (runtime, store) = build_runtime_with_store("me");
+        let (_, sub) = top_with_subgroup(&store, 30, &["a-lead", "me"]).await;
+        // No state yet.
+        assert_eq!(runtime.sync_peer_for(&sub).await, None);
+        // No source-host elected.
+        runtime.apply_source_host_election(&sub, "Sub", None).await;
+        assert_eq!(runtime.sync_peer_for(&sub).await, None);
+        // This node is the source-host: it probes nobody.
+        runtime
+            .apply_source_host_election(&sub, "Sub", Some("me"))
+            .await;
+        assert_eq!(runtime.sync_peer_for(&sub).await, None);
     }
 }

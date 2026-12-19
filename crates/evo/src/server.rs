@@ -1913,6 +1913,68 @@ enum ClientRequest {
         /// Device id to remove.
         device_id: String,
     },
+    /// Add a group to a multi-room group as a member group.
+    /// The member is a group, not a device, so no domain-trust
+    /// check applies to it, and the group record's `members`
+    /// stays device ids; the member group appears in the
+    /// record's `member_groups`. Refused (and nothing recorded)
+    /// for a group that is its own member, an unknown group, a
+    /// third level of nesting, or a second parent. Idempotent on
+    /// an already-present member group. Capability-gated by
+    /// `plugins_admin` and step-up-aware.
+    AddMemberGroup {
+        /// Canonical id of the group that gains the member.
+        group_id: String,
+        /// Canonical id of the group being added.
+        member_group_id: String,
+    },
+    /// Release a member group from a multi-room group. The member
+    /// group stays, with its own members. A group that is not a
+    /// member is a success that changes nothing. Capability-gated
+    /// by `plugins_admin` and step-up-aware.
+    RemoveMemberGroup {
+        /// Canonical id of the group that loses the member.
+        group_id: String,
+        /// Canonical id of the group being released.
+        member_group_id: String,
+    },
+    /// Move a member group from one parent group to another in one
+    /// step. The member group stays, with its own members, and ends up
+    /// under the destination alone; a device member of the source that
+    /// shares its id stays where it is. The delay the source stored for
+    /// the group is dropped and the destination reads 0. Refused (and
+    /// nothing recorded) for a blank id, an unknown group, a group on
+    /// both sides, a member group that is not a member of the source,
+    /// a third level of nesting, a second parent, or a group moved into
+    /// itself. Capability-gated by `plugins_admin` and step-up-aware.
+    MoveMemberGroup {
+        /// Canonical id of the parent that loses the member group.
+        from_group_id: String,
+        /// Canonical id of the parent that gains the member group.
+        to_group_id: String,
+        /// Canonical id of the member group being moved.
+        member_group_id: String,
+    },
+    /// Set the delay, in milliseconds, of one member of a multi-room
+    /// group. The member is named by kind (`device` or `group`) and
+    /// id: a device and a group that share an id have separate
+    /// delays. A value outside 0..=2000 is a contract violation and a
+    /// member that is not in the group is not found; neither records
+    /// anything. The group record's `member_delays` is the readback.
+    /// The receiver adds this device's own device-kind delay to its
+    /// render time, and a group-kind delay is the parent delay for the
+    /// devices in that member group, and is not added as this device's
+    /// own delay. Capability-gated by `plugins_admin` and step-up-aware.
+    SetMemberDelay {
+        /// Canonical id of the group.
+        group_id: String,
+        /// Whether the member is a device or a group.
+        member_kind: evo_witness::GroupMemberKind,
+        /// Device id or group id of the member.
+        member_id: String,
+        /// Delay in milliseconds.
+        delay_ms: i64,
+    },
     /// Delete a multi-room group (cascades to membership).
     /// Idempotent on absent ids — returns `removed = false`
     /// without erroring. Capability-gated by `plugins_admin`
@@ -5387,6 +5449,18 @@ enum ClientResponse {
         group: bool,
         /// The group record (post-update for write paths).
         record: crate::groups::Group,
+    },
+    /// Successful response to [`ClientRequest::MoveMemberGroup`].
+    /// Both parents as they read after the move.
+    MovedGroups {
+        /// Always `true`; the distinctive top-level key.
+        moved_groups: bool,
+        /// The source: the member group is no longer in its
+        /// `member_groups`.
+        from: crate::groups::Group,
+        /// The destination: the member group is in its
+        /// `member_groups` and its delay reads 0.
+        to: crate::groups::Group,
     },
     /// Successful response to
     /// [`ClientRequest::ListGroups`].
@@ -13132,6 +13206,43 @@ async fn dispatch_request(
             )
             .await
         }
+        req @ (ClientRequest::AddMemberGroup { .. }
+        | ClientRequest::RemoveMemberGroup { .. }) => {
+            handle_member_group_request(
+                group_store,
+                auth_service,
+                auth_session_store,
+                lifecycle_ledger,
+                conn,
+                req,
+                step_up_token.map(str::to_owned),
+            )
+            .await
+        }
+        req @ ClientRequest::MoveMemberGroup { .. } => {
+            handle_move_member_group(
+                group_store,
+                auth_service,
+                auth_session_store,
+                lifecycle_ledger,
+                conn,
+                req,
+                step_up_token.map(str::to_owned),
+            )
+            .await
+        }
+        req @ ClientRequest::SetMemberDelay { .. } => {
+            handle_set_member_delay(
+                group_store,
+                auth_service,
+                auth_session_store,
+                lifecycle_ledger,
+                conn,
+                req,
+                step_up_token.map(str::to_owned),
+            )
+            .await
+        }
         ClientRequest::DeleteGroup { group_id } => {
             handle_delete_group(
                 group_store,
@@ -14022,6 +14133,10 @@ fn client_request_op_tag(req: &ClientRequest) -> &'static str {
         ClientRequest::PluginRestore { .. } => "plugin_restore",
         ClientRequest::AddGroupMember { .. } => "add_group_member",
         ClientRequest::RemoveGroupMember { .. } => "remove_group_member",
+        ClientRequest::AddMemberGroup { .. } => "add_member_group",
+        ClientRequest::RemoveMemberGroup { .. } => "remove_member_group",
+        ClientRequest::MoveMemberGroup { .. } => "move_member_group",
+        ClientRequest::SetMemberDelay { .. } => "set_member_delay",
         ClientRequest::DeleteGroup { .. } => "delete_group",
         ClientRequest::MoveGroupMember { .. } => "move_group_member",
         ClientRequest::SelectGroupLeaderSuccessor { .. } => {
@@ -21166,9 +21281,37 @@ fn group_error_to_response(
             )
             .with_subclass("member_id_invalid"),
         },
-        GroupError::Persistence(p) => ClientResponse::Error {
-            error: ApiError::new(ErrorClass::Internal, format!("{op}: {p}"))
+        // A refusal the store makes is the caller's to correct, not an
+        // internal fault: a group that is not there is `NotFound`, and
+        // a member the rules refuse (itself, a third level, a second
+        // parent) is a contract violation. Anything else stays
+        // internal.
+        GroupError::Persistence(p) => match p {
+            crate::persistence::PersistenceError::NotFound(_) => {
+                ClientResponse::Error {
+                    error: ApiError::new(
+                        ErrorClass::NotFound,
+                        format!("{op}: {p}"),
+                    )
+                    .with_subclass("group_not_found"),
+                }
+            }
+            crate::persistence::PersistenceError::Invalid(_) => {
+                ClientResponse::Error {
+                    error: ApiError::new(
+                        ErrorClass::ContractViolation,
+                        format!("{op}: {p}"),
+                    )
+                    .with_subclass("group_member_refused"),
+                }
+            }
+            _ => ClientResponse::Error {
+                error: ApiError::new(
+                    ErrorClass::Internal,
+                    format!("{op}: {p}"),
+                )
                 .with_subclass("group_persistence_failed"),
+            },
         },
         GroupError::DeviceNotInDomain(id) => ClientResponse::Error {
             error: ApiError::new(
@@ -22081,6 +22224,270 @@ async fn handle_add_group_member(
     response
 }
 
+/// Admit or release a member group. The request is a group inside
+/// a group, so the domain-trust check that guards a device add does
+/// not run: a group id is not a device. The capability gate and the
+/// step-up check are the ones `add_group_member` runs; a request
+/// that fails either reaches no store call.
+async fn handle_member_group_request(
+    group_store: Option<&Arc<crate::groups::GroupStore>>,
+    auth_service: Option<&Arc<dyn crate::auth::AuthService>>,
+    auth_session_store: &Arc<crate::auth::AuthSessionStore>,
+    lifecycle_ledger: Option<&Arc<crate::ledger::LedgerPrimitive>>,
+    conn: &ConnectionState,
+    req: ClientRequest,
+    step_up_token: Option<String>,
+) -> ClientResponse {
+    let (operation, group_id, member_group_id, add) = match req {
+        ClientRequest::AddMemberGroup {
+            group_id,
+            member_group_id,
+        } => ("add_member_group", group_id, member_group_id, true),
+        ClientRequest::RemoveMemberGroup {
+            group_id,
+            member_group_id,
+        } => ("remove_member_group", group_id, member_group_id, false),
+        _ => {
+            return ClientResponse::Error {
+                error: ApiError::new(
+                    ErrorClass::Internal,
+                    "member group request: not a member group op".to_string(),
+                )
+                .with_subclass("member_group_op_misrouted"),
+            };
+        }
+    };
+    if !conn.has(CAPABILITY_PLUGINS_ADMIN) {
+        emit_capability_missing(lifecycle_ledger, operation, conn).await;
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::PermissionDenied,
+                format!("{operation}: plugins_admin not granted"),
+            )
+            .with_subclass("plugins_admin_not_granted"),
+        };
+    }
+    let principal = match maybe_validate_step_up(
+        auth_service,
+        auth_session_store,
+        lifecycle_ledger,
+        conn,
+        operation,
+        step_up_token.as_deref(),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let Some(store) = group_store else {
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::Internal,
+                format!("{operation}: group_store not configured"),
+            )
+            .with_subclass("group_store_not_configured"),
+        };
+    };
+    let outcome = if add {
+        store.add_member_group(&group_id, &member_group_id).await
+    } else {
+        store.remove_member_group(&group_id, &member_group_id).await
+    };
+    let response = match outcome {
+        Ok(record) => ClientResponse::Group {
+            group: true,
+            record,
+        },
+        Err(e) => group_error_to_response(operation, e),
+    };
+    emit_operation_executed(
+        lifecycle_ledger,
+        operation,
+        "plugins_admin",
+        principal,
+        conn,
+        &response,
+    )
+    .await;
+    response
+}
+
+/// Move a member group from one parent to another. The request is a
+/// group inside a group, so the domain-trust check that guards a
+/// device add does not run: a group id is not a device. The capability
+/// gate and the step-up check are the ones `add_member_group` runs; a
+/// request that fails either reaches no store call. Success returns
+/// both parents as they read after the move.
+async fn handle_move_member_group(
+    group_store: Option<&Arc<crate::groups::GroupStore>>,
+    auth_service: Option<&Arc<dyn crate::auth::AuthService>>,
+    auth_session_store: &Arc<crate::auth::AuthSessionStore>,
+    lifecycle_ledger: Option<&Arc<crate::ledger::LedgerPrimitive>>,
+    conn: &ConnectionState,
+    req: ClientRequest,
+    step_up_token: Option<String>,
+) -> ClientResponse {
+    let operation = "move_member_group";
+    let ClientRequest::MoveMemberGroup {
+        from_group_id,
+        to_group_id,
+        member_group_id,
+    } = req
+    else {
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::Internal,
+                "move_member_group: not a move_member_group request"
+                    .to_string(),
+            )
+            .with_subclass("move_member_group_misrouted"),
+        };
+    };
+    if !conn.has(CAPABILITY_PLUGINS_ADMIN) {
+        emit_capability_missing(lifecycle_ledger, operation, conn).await;
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::PermissionDenied,
+                "move_member_group: plugins_admin not granted".to_string(),
+            )
+            .with_subclass("plugins_admin_not_granted"),
+        };
+    }
+    let principal = match maybe_validate_step_up(
+        auth_service,
+        auth_session_store,
+        lifecycle_ledger,
+        conn,
+        operation,
+        step_up_token.as_deref(),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let Some(store) = group_store else {
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::Internal,
+                "move_member_group: group_store not configured".to_string(),
+            )
+            .with_subclass("group_store_not_configured"),
+        };
+    };
+    let response = match store
+        .move_member_group(&from_group_id, &to_group_id, &member_group_id)
+        .await
+    {
+        Ok((from, to)) => ClientResponse::MovedGroups {
+            moved_groups: true,
+            from,
+            to,
+        },
+        Err(e) => group_error_to_response(operation, e),
+    };
+    emit_operation_executed(
+        lifecycle_ledger,
+        operation,
+        "plugins_admin",
+        principal,
+        conn,
+        &response,
+    )
+    .await;
+    response
+}
+
+/// Set one member's delay. The same `plugins_admin` grant and step-up
+/// as the member group requests; a request that fails either reaches
+/// no store call. A group is not a device, so no domain-roster check
+/// runs. A value too large for the store's range type is out of range
+/// by definition and is refused the same way as any other.
+async fn handle_set_member_delay(
+    group_store: Option<&Arc<crate::groups::GroupStore>>,
+    auth_service: Option<&Arc<dyn crate::auth::AuthService>>,
+    auth_session_store: &Arc<crate::auth::AuthSessionStore>,
+    lifecycle_ledger: Option<&Arc<crate::ledger::LedgerPrimitive>>,
+    conn: &ConnectionState,
+    req: ClientRequest,
+    step_up_token: Option<String>,
+) -> ClientResponse {
+    let operation = "set_member_delay";
+    let ClientRequest::SetMemberDelay {
+        group_id,
+        member_kind,
+        member_id,
+        delay_ms,
+    } = req
+    else {
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::Internal,
+                "set_member_delay: not a set_member_delay request".to_string(),
+            )
+            .with_subclass("set_member_delay_misrouted"),
+        };
+    };
+    if !conn.has(CAPABILITY_PLUGINS_ADMIN) {
+        emit_capability_missing(lifecycle_ledger, operation, conn).await;
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::PermissionDenied,
+                "set_member_delay: plugins_admin not granted".to_string(),
+            )
+            .with_subclass("plugins_admin_not_granted"),
+        };
+    }
+    let principal = match maybe_validate_step_up(
+        auth_service,
+        auth_session_store,
+        lifecycle_ledger,
+        conn,
+        operation,
+        step_up_token.as_deref(),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let Some(store) = group_store else {
+        return ClientResponse::Error {
+            error: ApiError::new(
+                ErrorClass::Internal,
+                "set_member_delay: group_store not configured".to_string(),
+            )
+            .with_subclass("group_store_not_configured"),
+        };
+    };
+    let delay_ms = i32::try_from(delay_ms).unwrap_or(if delay_ms < 0 {
+        i32::MIN
+    } else {
+        i32::MAX
+    });
+    let response = match store
+        .set_member_delay(&group_id, member_kind, &member_id, delay_ms)
+        .await
+    {
+        Ok(record) => ClientResponse::Group {
+            group: true,
+            record,
+        },
+        Err(e) => group_error_to_response(operation, e),
+    };
+    emit_operation_executed(
+        lifecycle_ledger,
+        operation,
+        "plugins_admin",
+        principal,
+        conn,
+        &response,
+    )
+    .await;
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_remove_group_member(
     group_store: Option<&Arc<crate::groups::GroupStore>>,
@@ -22158,6 +22565,10 @@ async fn handle_remove_group_member(
                         at: std::time::SystemTime::now(),
                     };
                 if let Err(e) = happenings.emit_durable(happening).await {
+                    // LOGGING.md §2: warn (recoverable anomaly - the
+                    // durable happening failed to emit, but the
+                    // response below still tells the caller a successor
+                    // is required, and nothing has been removed).
                     tracing::warn!(
                         error = %e,
                         group_id = %group_id,
@@ -22549,6 +22960,9 @@ async fn handle_cancel_group_leader_successor(
             pinned_source_host: None,
             leader_ms: crate::persistence::DEFAULT_GROUP_LEADER_MS,
             effective_leader: None,
+            member_groups: Vec::new(),
+            clock_topology: crate::persistence::GroupClockTopology::FlatFanout,
+            member_delays: Vec::new(),
         },
     };
     emit_operation_executed(
@@ -39740,6 +40154,1228 @@ charter = "minimal test rack"
                  leaked scope: {}",
                 cap.scope()
             );
+        }
+    }
+
+    // ---- member group requests -------------------------------
+
+    fn member_req(
+        op: &str,
+        group_id: &str,
+        member_group_id: &str,
+    ) -> ClientRequest {
+        serde_json::from_value(serde_json::json!({
+            "op": op,
+            "group_id": group_id,
+            "member_group_id": member_group_id,
+        }))
+        .unwrap()
+    }
+
+    fn admin_conn() -> ConnectionState {
+        conn_with_scope_no_sitting(CAPABILITY_PLUGINS_ADMIN)
+    }
+
+    fn error_of(resp: &ClientResponse) -> &ApiError {
+        match resp {
+            ClientResponse::Error { error } => error,
+            other => panic!("expected an error response, got {other:?}"),
+        }
+    }
+
+    fn record_of(resp: ClientResponse) -> crate::groups::Group {
+        match resp {
+            ClientResponse::Group { group, record } => {
+                assert!(group);
+                record
+            }
+            other => panic!("expected a group record, got {other:?}"),
+        }
+    }
+
+    /// A group store bound to an in-memory chain that admits only
+    /// `founder`, so no group id is a domain device.
+    async fn member_group_chain_store() -> (
+        Arc<crate::groups::GroupStore>,
+        Arc<crate::domain_witness::runtime::DomainWitnessRuntime>,
+    ) {
+        use crate::domain_witness::chain::{
+            DomainChain, DomainChainPersistence,
+        };
+        use rand_core::{OsRng, RngCore};
+        let mut secret = ed25519_dalek::SecretKey::default();
+        OsRng.fill_bytes(&mut secret);
+        let runtime = Arc::new(
+            crate::domain_witness::runtime::DomainWitnessRuntime::new(
+                Arc::new(DomainChain::new(DomainChainPersistence::Memory)),
+                ed25519_dalek::SigningKey::from_bytes(&secret),
+                "founder".into(),
+            ),
+        );
+        runtime
+            .bootstrap_genesis("Founder".into(), Vec::new())
+            .await
+            .unwrap();
+        let store = Arc::new(member_group_plain_store());
+        store.set_witness_runtime(Arc::clone(&runtime));
+        (store, runtime)
+    }
+
+    fn member_group_plain_store() -> crate::groups::GroupStore {
+        crate::groups::GroupStore::new(
+            Arc::new(crate::persistence::MemoryPersistenceStore::default()),
+            Arc::new(crate::happenings::HappeningBus::with_capacity(64)),
+        )
+    }
+
+    async fn run_member_group(
+        store: &Arc<crate::groups::GroupStore>,
+        conn: &ConnectionState,
+        req: ClientRequest,
+    ) -> ClientResponse {
+        let session_store =
+            Arc::new(crate::auth::AuthSessionStore::with_defaults());
+        handle_member_group_request(
+            Some(store),
+            None,
+            &session_store,
+            None,
+            conn,
+            req,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn member_group_requests_admit_and_release_with_a_readback() {
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = store.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        let conn = admin_conn();
+        let len = runtime.chain_length();
+
+        let rec = record_of(
+            run_member_group(
+                &store,
+                &conn,
+                member_req("add_member_group", m, sb),
+            )
+            .await,
+        );
+        assert_eq!(runtime.chain_length(), len + 1);
+        assert_eq!(rec.member_groups, vec![sb.to_string()]);
+        // `members` stays device ids.
+        assert_eq!(rec.members, vec!["dev-a".to_string()]);
+        assert!(!rec.members.iter().any(|d| d == sb));
+        assert_eq!(
+            rec.clock_topology,
+            crate::persistence::GroupClockTopology::FlatFanout
+        );
+        // The same add again is a success that appends nothing.
+        let again = record_of(
+            run_member_group(
+                &store,
+                &conn,
+                member_req("add_member_group", m, sb),
+            )
+            .await,
+        );
+        assert_eq!(again.member_groups, vec![sb.to_string()]);
+        assert_eq!(runtime.chain_length(), len + 1);
+
+        let rec = record_of(
+            run_member_group(
+                &store,
+                &conn,
+                member_req("remove_member_group", m, sb),
+            )
+            .await,
+        );
+        assert_eq!(runtime.chain_length(), len + 2);
+        assert!(rec.member_groups.is_empty());
+        assert_eq!(rec.members, vec!["dev-a".to_string()]);
+        // Releasing what is not a member is a success and appends nothing.
+        record_of(
+            run_member_group(
+                &store,
+                &conn,
+                member_req("remove_member_group", m, sb),
+            )
+            .await,
+        );
+        assert_eq!(runtime.chain_length(), len + 2);
+    }
+
+    /// A group is not a device: nothing about the member group id is
+    /// checked against the domain roster, which here holds only the
+    /// founder.
+    #[tokio::test]
+    async fn a_member_group_is_not_refused_for_not_being_a_domain_device() {
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["founder".into()]).await.unwrap();
+        let sub = store.create("Sub", &["founder".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        let projection = runtime.current_projection();
+        assert!(!projection.trust.contains_key(sb));
+        assert!(!projection.trust.contains_key(m));
+        let resp = run_member_group(
+            &store,
+            &admin_conn(),
+            member_req("add_member_group", m, sb),
+        )
+        .await;
+        assert_eq!(record_of(resp).member_groups, vec![sb.to_string()]);
+    }
+
+    async fn refusal_cases(
+        store: &Arc<crate::groups::GroupStore>,
+    ) -> Vec<(&'static str, ClientRequest, ErrorClass)> {
+        let a = store.create("A", &["dev-a".into()]).await.unwrap();
+        let b = store.create("B", &["dev-b".into()]).await.unwrap();
+        let c = store.create("C", &["dev-c".into()]).await.unwrap();
+        let d = store.create("D", &["dev-d".into()]).await.unwrap();
+        let (a, b, c, d) = (
+            a.group_id.0.clone(),
+            b.group_id.0.clone(),
+            c.group_id.0.clone(),
+            d.group_id.0.clone(),
+        );
+        // a holds b.
+        let conn = admin_conn();
+        record_of(
+            run_member_group(
+                store,
+                &conn,
+                member_req("add_member_group", &a, &b),
+            )
+            .await,
+        );
+        vec![
+            (
+                "self",
+                member_req("add_member_group", &c, &c),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "unknown parent",
+                member_req("add_member_group", "ghost", &c),
+                ErrorClass::NotFound,
+            ),
+            (
+                "unknown member",
+                member_req("add_member_group", &c, "ghost"),
+                ErrorClass::NotFound,
+            ),
+            (
+                "third level: parent is a member",
+                member_req("add_member_group", &b, &c),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "third level: member holds a group",
+                member_req("add_member_group", &c, &a),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "second parent",
+                member_req("add_member_group", &d, &b),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "blank member",
+                member_req("add_member_group", &c, "  "),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "remove: unknown parent",
+                member_req("remove_member_group", "ghost", &b),
+                ErrorClass::NotFound,
+            ),
+            (
+                "remove: blank member",
+                member_req("remove_member_group", &a, "  "),
+                ErrorClass::ContractViolation,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn member_group_refusals_are_not_internal_and_append_nothing() {
+        let (store, runtime) = member_group_chain_store().await;
+        let cases = refusal_cases(&store).await;
+        let len = runtime.chain_length();
+        let conn = admin_conn();
+        for (name, req, want) in cases {
+            let resp = run_member_group(&store, &conn, req).await;
+            let err = error_of(&resp);
+            assert_ne!(err.class, ErrorClass::Internal, "{name}: {err:?}");
+            assert_eq!(err.class, want, "{name}: {err:?}");
+            assert_eq!(runtime.chain_length(), len, "{name} appended");
+        }
+    }
+
+    #[tokio::test]
+    async fn member_group_refusals_are_not_internal_without_a_chain() {
+        let store = Arc::new(member_group_plain_store());
+        let cases = refusal_cases(&store).await;
+        let conn = admin_conn();
+        for (name, req, want) in cases {
+            let resp = run_member_group(&store, &conn, req).await;
+            let err = error_of(&resp);
+            assert_ne!(err.class, ErrorClass::Internal, "{name}: {err:?}");
+            assert_eq!(err.class, want, "{name}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn member_group_requests_without_the_grant_append_nothing() {
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = store.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        let len = runtime.chain_length();
+        let no_grant = conn_with_scope_no_sitting("some_other_scope");
+        let resp = run_member_group(
+            &store,
+            &no_grant,
+            member_req("add_member_group", m, sb),
+        )
+        .await;
+        assert_eq!(error_of(&resp).class, ErrorClass::PermissionDenied);
+        assert_eq!(runtime.chain_length(), len);
+        // A release without the grant leaves the member in place.
+        run_member_group(
+            &store,
+            &admin_conn(),
+            member_req("add_member_group", m, sb),
+        )
+        .await;
+        let len = runtime.chain_length();
+        let resp = run_member_group(
+            &store,
+            &no_grant,
+            member_req("remove_member_group", m, sb),
+        )
+        .await;
+        assert_eq!(error_of(&resp).class, ErrorClass::PermissionDenied);
+        assert_eq!(runtime.chain_length(), len);
+        assert_eq!(
+            runtime
+                .current_projection()
+                .groups
+                .get(m)
+                .unwrap()
+                .member_groups,
+            vec![sb.to_string()]
+        );
+    }
+
+    /// With an auth service configured the request needs the same
+    /// step-up as `add_group_member`: no token appends nothing, a
+    /// valid token goes through.
+    #[tokio::test]
+    async fn member_group_requests_take_the_same_step_up() {
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = store.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        let auth: Arc<dyn crate::auth::AuthService> =
+            Arc::new(crate::auth::NoAuthService);
+        let session_store =
+            Arc::new(crate::auth::AuthSessionStore::with_defaults());
+        let conn = admin_conn();
+        let len = runtime.chain_length();
+        let resp = handle_member_group_request(
+            Some(&store),
+            Some(&auth),
+            &session_store,
+            None,
+            &conn,
+            member_req("add_member_group", m, sb),
+            None,
+        )
+        .await;
+        assert_eq!(
+            error_of(&resp)
+                .details
+                .as_ref()
+                .and_then(|d| d["subclass"].as_str()),
+            Some("step_up_required")
+        );
+        assert_eq!(runtime.chain_length(), len);
+
+        let session = session_store.issue(
+            principal_for(1000),
+            "uid:1000".to_owned(),
+            None,
+        );
+        let resp = handle_member_group_request(
+            Some(&store),
+            Some(&auth),
+            &session_store,
+            None,
+            &conn,
+            member_req("add_member_group", m, sb),
+            Some(session.token.clone()),
+        )
+        .await;
+        assert_eq!(record_of(resp).member_groups, vec![sb.to_string()]);
+        assert_eq!(runtime.chain_length(), len + 1);
+    }
+
+    #[test]
+    fn group_errors_map_to_their_response_class() {
+        use crate::groups::GroupError;
+        use crate::persistence::PersistenceError;
+        let class = |e: GroupError| match group_error_to_response("op", e) {
+            ClientResponse::Error { error } => error.class,
+            other => panic!("expected an error, got {other:?}"),
+        };
+        assert_eq!(
+            class(GroupError::NotFound("g".into())),
+            ErrorClass::NotFound
+        );
+        assert_eq!(
+            class(GroupError::Persistence(PersistenceError::NotFound(
+                "g".into()
+            ))),
+            ErrorClass::NotFound
+        );
+        assert_eq!(
+            class(GroupError::Persistence(PersistenceError::Invalid(
+                "x".into()
+            ))),
+            ErrorClass::ContractViolation
+        );
+        assert_eq!(
+            class(GroupError::InvalidMemberId),
+            ErrorClass::ContractViolation
+        );
+        // Anything else the store reports stays internal.
+        assert_eq!(
+            class(GroupError::Persistence(PersistenceError::Io {
+                context: "c".into(),
+                detail: "d".into(),
+            })),
+            ErrorClass::Internal
+        );
+    }
+
+    #[test]
+    fn member_group_ops_are_on_the_wire() {
+        let add = member_req("add_member_group", "g", "m");
+        let remove = member_req("remove_member_group", "g", "m");
+        assert_eq!(client_request_op_tag(&add), "add_member_group");
+        assert_eq!(client_request_op_tag(&remove), "remove_member_group");
+        // Unknown fields are refused, like every other request.
+        assert!(serde_json::from_value::<ClientRequest>(serde_json::json!({
+            "op": "add_member_group",
+            "group_id": "g",
+            "member_group_id": "m",
+            "device_id": "d",
+        }))
+        .is_err());
+        let ids: Vec<String> = crate::projection_schema::canonical_schema()
+            .into_iter()
+            .map(|op| op.id.to_string())
+            .collect();
+        assert!(ids.iter().any(|i| i == "add_member_group"));
+        assert!(ids.iter().any(|i| i == "remove_member_group"));
+    }
+
+    /// The dispatch arm forwards the connection and the step-up token.
+    /// `dispatch_request` cannot be driven from a unit test, so the
+    /// link is pinned where it lives, as the plugin-gate carriage is.
+    #[test]
+    fn the_member_group_arm_forwards_the_grant_and_the_step_up_token() {
+        let src = include_str!("server.rs");
+        let body = &src[..src
+            .find("\nmod tests {")
+            .or_else(|| src.find("\n#[cfg(test)]"))
+            .unwrap_or(src.len())];
+        let arm_at = body
+            .find("req @ (ClientRequest::AddMemberGroup { .. }")
+            .expect("the member group arm must exist");
+        let arm_end = body[arm_at..]
+            .find(".await")
+            .map(|i| arm_at + i)
+            .expect("the arm must call its handler");
+        let arm = &body[arm_at..arm_end];
+        assert!(arm.contains("ClientRequest::RemoveMemberGroup { .. }"));
+        assert!(arm.contains("handle_member_group_request("));
+        assert!(arm.contains("conn,"), "the connection carries the grant");
+        assert!(arm.contains("req,"), "the request must be forwarded");
+        assert!(
+            arm.contains("step_up_token.map(str::to_owned),"),
+            "the step-up token must reach the handler"
+        );
+        assert!(arm.contains("auth_service,"));
+    }
+
+    // ---- set_member_delay ------------------------------------
+
+    fn delay_req(
+        group_id: &str,
+        kind: &str,
+        member_id: &str,
+        delay_ms: i64,
+    ) -> ClientRequest {
+        serde_json::from_value(serde_json::json!({
+            "op": "set_member_delay",
+            "group_id": group_id,
+            "member_kind": kind,
+            "member_id": member_id,
+            "delay_ms": delay_ms,
+        }))
+        .unwrap()
+    }
+
+    async fn run_delay(
+        store: &Arc<crate::groups::GroupStore>,
+        conn: &ConnectionState,
+        req: ClientRequest,
+    ) -> ClientResponse {
+        let session_store =
+            Arc::new(crate::auth::AuthSessionStore::with_defaults());
+        handle_set_member_delay(
+            Some(store),
+            None,
+            &session_store,
+            None,
+            conn,
+            req,
+            None,
+        )
+        .await
+    }
+
+    fn entry_of(
+        rec: &crate::groups::Group,
+        kind: evo_witness::GroupMemberKind,
+        id: &str,
+    ) -> Option<u32> {
+        rec.member_delays
+            .iter()
+            .find(|e| e.kind == kind && e.member_id == id)
+            .map(|e| e.delay_ms)
+    }
+
+    #[tokio::test]
+    async fn set_member_delay_returns_the_record_with_the_delay() {
+        use evo_witness::GroupMemberKind::{Device, Group};
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = store.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        store.add_member_group(m, sb).await.unwrap();
+        let conn = admin_conn();
+        let len = runtime.chain_length();
+
+        let rec = record_of(
+            run_delay(&store, &conn, delay_req(m, "device", "dev-a", 120))
+                .await,
+        );
+        assert_eq!(entry_of(&rec, Device, "dev-a"), Some(120));
+        let rec = record_of(
+            run_delay(&store, &conn, delay_req(m, "group", sb, 2000)).await,
+        );
+        assert_eq!(entry_of(&rec, Group, sb), Some(2000));
+        assert_eq!(entry_of(&rec, Device, "dev-a"), Some(120));
+        assert_eq!(runtime.chain_length(), len + 2);
+        // `members` stays device ids.
+        assert_eq!(rec.members, vec!["dev-a".to_string()]);
+        // The same value again appends nothing.
+        record_of(
+            run_delay(&store, &conn, delay_req(m, "group", sb, 2000)).await,
+        );
+        assert_eq!(runtime.chain_length(), len + 2);
+    }
+
+    #[tokio::test]
+    async fn set_member_delay_refusals_are_classed_and_append_nothing() {
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = store.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        store.add_member_group(m, sb).await.unwrap();
+        let len = runtime.chain_length();
+        let conn = admin_conn();
+        let cases = [
+            (
+                "below range",
+                delay_req(m, "device", "dev-a", -1),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "above range",
+                delay_req(m, "device", "dev-a", 2001),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "far above range",
+                delay_req(m, "device", "dev-a", i64::MAX),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "far below range",
+                delay_req(m, "device", "dev-a", i64::MIN),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "range before member",
+                delay_req(m, "device", "ghost", 5000),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "not a device member",
+                delay_req(m, "device", "ghost", 10),
+                ErrorClass::NotFound,
+            ),
+            (
+                "device id as group",
+                delay_req(m, "group", "dev-a", 10),
+                ErrorClass::NotFound,
+            ),
+            (
+                "group id as device",
+                delay_req(m, "device", sb, 10),
+                ErrorClass::NotFound,
+            ),
+            (
+                "unknown group",
+                delay_req("ghost", "device", "dev-a", 10),
+                ErrorClass::NotFound,
+            ),
+            (
+                "blank member",
+                delay_req(m, "device", "  ", 10),
+                ErrorClass::ContractViolation,
+            ),
+        ];
+        for (name, req, want) in cases {
+            let resp = run_delay(&store, &conn, req).await;
+            let err = error_of(&resp);
+            assert_ne!(err.class, ErrorClass::Internal, "{name}: {err:?}");
+            assert_eq!(err.class, want, "{name}: {err:?}");
+            assert_eq!(runtime.chain_length(), len, "{name} appended");
+        }
+        // The same classes with no chain bound.
+        let plain = Arc::new(member_group_plain_store());
+        let g = plain.create("G", &["dev-a".into()]).await.unwrap();
+        let gid = g.group_id.as_str();
+        for (name, req, want) in [
+            (
+                "below range",
+                delay_req(gid, "device", "dev-a", -1),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "above range",
+                delay_req(gid, "device", "dev-a", 2001),
+                ErrorClass::ContractViolation,
+            ),
+            (
+                "not a member",
+                delay_req(gid, "device", "ghost", 10),
+                ErrorClass::NotFound,
+            ),
+            (
+                "unknown group",
+                delay_req("ghost", "device", "dev-a", 10),
+                ErrorClass::NotFound,
+            ),
+        ] {
+            let resp = run_delay(&plain, &conn, req).await;
+            assert_eq!(error_of(&resp).class, want, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_member_delay_without_the_grant_appends_nothing() {
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let m = master.group_id.as_str();
+        let len = runtime.chain_length();
+        let no_grant = conn_with_scope_no_sitting("some_other_scope");
+        let resp =
+            run_delay(&store, &no_grant, delay_req(m, "device", "dev-a", 120))
+                .await;
+        assert_eq!(error_of(&resp).class, ErrorClass::PermissionDenied);
+        assert_eq!(runtime.chain_length(), len);
+        assert_eq!(
+            runtime.current_projection().member_delay(
+                m,
+                evo_witness::GroupMemberKind::Device,
+                "dev-a"
+            ),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_member_delay_takes_the_same_step_up() {
+        let (store, runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let m = master.group_id.as_str();
+        let auth: Arc<dyn crate::auth::AuthService> =
+            Arc::new(crate::auth::NoAuthService);
+        let session_store =
+            Arc::new(crate::auth::AuthSessionStore::with_defaults());
+        let conn = admin_conn();
+        let len = runtime.chain_length();
+        let resp = handle_set_member_delay(
+            Some(&store),
+            Some(&auth),
+            &session_store,
+            None,
+            &conn,
+            delay_req(m, "device", "dev-a", 120),
+            None,
+        )
+        .await;
+        assert_eq!(
+            error_of(&resp)
+                .details
+                .as_ref()
+                .and_then(|d| d["subclass"].as_str()),
+            Some("step_up_required")
+        );
+        assert_eq!(runtime.chain_length(), len);
+        let session = session_store.issue(
+            principal_for(1000),
+            "uid:1000".to_owned(),
+            None,
+        );
+        let resp = handle_set_member_delay(
+            Some(&store),
+            Some(&auth),
+            &session_store,
+            None,
+            &conn,
+            delay_req(m, "device", "dev-a", 120),
+            Some(session.token.clone()),
+        )
+        .await;
+        let rec = record_of(resp);
+        assert_eq!(
+            entry_of(&rec, evo_witness::GroupMemberKind::Device, "dev-a"),
+            Some(120)
+        );
+        assert_eq!(runtime.chain_length(), len + 1);
+    }
+
+    #[test]
+    fn set_member_delay_is_on_the_wire() {
+        let req = delay_req("g", "device", "d", 5);
+        assert_eq!(client_request_op_tag(&req), "set_member_delay");
+        for bad in [
+            serde_json::json!({"op": "set_member_delay", "group_id": "g",
+                "member_kind": "banana", "member_id": "d", "delay_ms": 5}),
+            serde_json::json!({"op": "set_member_delay", "group_id": "g",
+                "member_kind": "device", "member_id": "d", "delay_ms": 5,
+                "extra": 1}),
+        ] {
+            assert!(serde_json::from_value::<ClientRequest>(bad).is_err());
+        }
+        let ids: Vec<String> = crate::projection_schema::canonical_schema()
+            .into_iter()
+            .map(|op| op.id.to_string())
+            .collect();
+        assert!(ids.iter().any(|i| i == "set_member_delay"));
+    }
+
+    #[test]
+    fn the_set_member_delay_arm_forwards_the_grant_and_the_step_up_token() {
+        let src = include_str!("server.rs");
+        let body = &src[..src
+            .find("\nmod tests {")
+            .or_else(|| src.find("\n#[cfg(test)]"))
+            .unwrap_or(src.len())];
+        let arm_at = body
+            .find("req @ ClientRequest::SetMemberDelay { .. }")
+            .expect("the set_member_delay arm must exist");
+        let arm_end = body[arm_at..]
+            .find(".await")
+            .map(|i| arm_at + i)
+            .expect("the arm must call its handler");
+        let arm = &body[arm_at..arm_end];
+        assert!(arm.contains("handle_set_member_delay("));
+        assert!(arm.contains("conn,"), "the connection carries the grant");
+        assert!(arm.contains("req,"), "the request must be forwarded");
+        assert!(arm.contains("auth_service,"));
+        assert!(
+            arm.contains("step_up_token.map(str::to_owned),"),
+            "the step-up token must reach the handler"
+        );
+    }
+
+    // ---- move_member_group -----------------------------------
+
+    fn move_req(from: &str, to: &str, child: &str) -> ClientRequest {
+        serde_json::from_value(serde_json::json!({
+            "op": "move_member_group",
+            "from_group_id": from,
+            "to_group_id": to,
+            "member_group_id": child,
+        }))
+        .unwrap()
+    }
+
+    async fn run_move(
+        store: &Arc<crate::groups::GroupStore>,
+        conn: &ConnectionState,
+        req: ClientRequest,
+    ) -> ClientResponse {
+        let session_store =
+            Arc::new(crate::auth::AuthSessionStore::with_defaults());
+        handle_move_member_group(
+            Some(store),
+            None,
+            &session_store,
+            None,
+            conn,
+            req,
+            None,
+        )
+        .await
+    }
+
+    fn both_of(
+        resp: ClientResponse,
+    ) -> (crate::groups::Group, crate::groups::Group) {
+        match resp {
+            ClientResponse::MovedGroups {
+                moved_groups,
+                from,
+                to,
+            } => {
+                assert!(moved_groups);
+                (from, to)
+            }
+            other => panic!("expected both groups, got {other:?}"),
+        }
+    }
+
+    fn subclass_of(err: &ApiError) -> Option<&str> {
+        err.details.as_ref().and_then(|d| d["subclass"].as_str())
+    }
+
+    struct MoveIds {
+        old: String,
+        new: String,
+        kid: String,
+        third: String,
+        lone: String,
+        deep: String,
+        under: String,
+    }
+
+    /// `old` holds the child `kid` (delay 300) and a device that shares
+    /// the child's id (delay 50). `new`, `third` and `lone` hold no
+    /// group. `deep` holds `under`.
+    async fn move_ids(store: &Arc<crate::groups::GroupStore>) -> MoveIds {
+        use evo_witness::GroupMemberKind::{Device, Group};
+        let mut ids = Vec::new();
+        for (name, dev) in [
+            ("Old", "dev-a"),
+            ("New", "dev-b"),
+            ("Kid", "dev-c"),
+            ("Third", "dev-e"),
+            ("Lone", "dev-f"),
+            ("Deep", "dev-g"),
+            ("Under", "dev-h"),
+        ] {
+            let g = store
+                .create(name, &[dev.into(), "dev-x".into()])
+                .await
+                .unwrap();
+            ids.push(g.group_id.as_str().to_string());
+        }
+        let f = MoveIds {
+            old: ids[0].clone(),
+            new: ids[1].clone(),
+            kid: ids[2].clone(),
+            third: ids[3].clone(),
+            lone: ids[4].clone(),
+            deep: ids[5].clone(),
+            under: ids[6].clone(),
+        };
+        store.add_member(&f.old, &f.kid).await.unwrap();
+        store.add_member_group(&f.old, &f.kid).await.unwrap();
+        store.add_member_group(&f.deep, &f.under).await.unwrap();
+        store
+            .set_member_delay(&f.old, Group, &f.kid, 300)
+            .await
+            .unwrap();
+        store
+            .set_member_delay(&f.old, Device, &f.kid, 50)
+            .await
+            .unwrap();
+        f
+    }
+
+    #[tokio::test]
+    async fn move_member_group_returns_both_parents_after_the_move() {
+        use evo_witness::GroupMemberKind::{Device, Group};
+        let (store, runtime) = member_group_chain_store().await;
+        let f = move_ids(&store).await;
+        let conn = admin_conn();
+        let len = runtime.chain_length();
+        let resp =
+            run_move(&store, &conn, move_req(&f.old, &f.new, &f.kid)).await;
+        // The wire shape: its own key, both records, not one group and
+        // not the list.
+        let wire = serde_json::to_value(&resp).unwrap();
+        assert_eq!(wire["moved_groups"], serde_json::json!(true));
+        assert!(wire.get("from").is_some() && wire.get("to").is_some());
+        for absent in ["group", "groups", "record", "entries"] {
+            assert!(wire.get(absent).is_none(), "{absent} must not appear");
+        }
+        let (from, to) = both_of(resp);
+        assert_eq!(from.group_id.as_str(), f.old);
+        assert_eq!(to.group_id.as_str(), f.new);
+        // The source no longer holds the child; the destination does,
+        // and its delay reads 0.
+        assert!(!from.member_groups.contains(&f.kid));
+        assert_eq!(to.member_groups, vec![f.kid.clone()]);
+        assert_eq!(entry_of(&to, Group, &f.kid), Some(0));
+        assert_eq!(entry_of(&from, Group, &f.kid), None);
+        // The device row on the source that shares the child's id, and
+        // its delay, stay.
+        assert!(from.members.contains(&f.kid));
+        assert_eq!(entry_of(&from, Device, &f.kid), Some(50));
+        // One op, and the child group stays with its devices.
+        assert_eq!(runtime.chain_length(), len + 1);
+        let kid = store.get(&f.kid).await.unwrap().unwrap();
+        assert_eq!(kid.members, vec!["dev-c", "dev-x"]);
+    }
+
+    #[tokio::test]
+    async fn move_member_group_refusals_are_classed_and_append_nothing() {
+        let (store, runtime) = member_group_chain_store().await;
+        let f = move_ids(&store).await;
+        let len = runtime.chain_length();
+        let groups_before = runtime.current_projection().groups.clone();
+        let conn = admin_conn();
+        let (o, n, k) = (f.old.as_str(), f.new.as_str(), f.kid.as_str());
+        let cases: Vec<(&str, ClientRequest, ErrorClass, &str)> = vec![
+            (
+                "blank source",
+                move_req(" ", n, k),
+                ErrorClass::ContractViolation,
+                "member_id_invalid",
+            ),
+            (
+                "blank destination",
+                move_req(o, "", k),
+                ErrorClass::ContractViolation,
+                "member_id_invalid",
+            ),
+            (
+                "blank child",
+                move_req(o, n, "  "),
+                ErrorClass::ContractViolation,
+                "member_id_invalid",
+            ),
+            (
+                "unknown source",
+                move_req("ghost", n, k),
+                ErrorClass::NotFound,
+                "group_not_found",
+            ),
+            (
+                "unknown destination",
+                move_req(o, "ghost", k),
+                ErrorClass::NotFound,
+                "group_not_found",
+            ),
+            (
+                "unknown child",
+                move_req(o, n, "ghost"),
+                ErrorClass::NotFound,
+                "group_not_found",
+            ),
+            (
+                "child not a member of the source",
+                move_req(n, &f.third, k),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+            (
+                "child in no group",
+                move_req(o, n, &f.lone),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+            (
+                "another parent",
+                move_req(&f.third, n, k),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+            (
+                "third level: destination inside a group",
+                move_req(o, &f.under, k),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+            (
+                "third level: child holds a group",
+                move_req(o, n, &f.deep),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+            (
+                "same group on both sides",
+                move_req(o, o, k),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+            (
+                "moved into itself",
+                move_req(o, k, k),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+        ];
+        for (name, req, class, sub) in cases {
+            let resp = run_move(&store, &conn, req).await;
+            let err = error_of(&resp);
+            assert_ne!(err.class, ErrorClass::Internal, "{name}: {err:?}");
+            assert_eq!(err.class, class, "{name}: {err:?}");
+            assert_eq!(subclass_of(err), Some(sub), "{name}: {err:?}");
+            assert_eq!(runtime.chain_length(), len, "{name} appended");
+        }
+        assert_eq!(runtime.current_projection().groups, groups_before);
+
+        // The same classes with no chain bound.
+        let plain = Arc::new(member_group_plain_store());
+        let p = move_ids(&plain).await;
+        let before = plain.list().await.unwrap();
+        for (name, req, class, sub) in [
+            (
+                "blank child",
+                move_req(&p.old, &p.new, " "),
+                ErrorClass::ContractViolation,
+                "member_id_invalid",
+            ),
+            (
+                "unknown destination",
+                move_req(&p.old, "ghost", &p.kid),
+                ErrorClass::NotFound,
+                "group_not_found",
+            ),
+            (
+                "child not a member of the source",
+                move_req(&p.new, &p.third, &p.kid),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+            (
+                "third level",
+                move_req(&p.old, &p.under, &p.kid),
+                ErrorClass::ContractViolation,
+                "group_member_refused",
+            ),
+        ] {
+            let resp = run_move(&plain, &conn, req).await;
+            let err = error_of(&resp);
+            assert_eq!(err.class, class, "{name}: {err:?}");
+            assert_eq!(subclass_of(err), Some(sub), "{name}: {err:?}");
+        }
+        assert_eq!(plain.list().await.unwrap(), before);
+    }
+
+    /// The child left the source, so a second request from that source
+    /// is a refusal and not a success that changes nothing.
+    #[tokio::test]
+    async fn a_second_move_from_the_old_source_is_refused() {
+        let (store, runtime) = member_group_chain_store().await;
+        let f = move_ids(&store).await;
+        let conn = admin_conn();
+        both_of(
+            run_move(&store, &conn, move_req(&f.old, &f.new, &f.kid)).await,
+        );
+        let len = runtime.chain_length();
+        let resp =
+            run_move(&store, &conn, move_req(&f.old, &f.new, &f.kid)).await;
+        let err = error_of(&resp);
+        assert_eq!(err.class, ErrorClass::ContractViolation);
+        assert_eq!(subclass_of(err), Some("group_member_refused"));
+        assert_eq!(runtime.chain_length(), len);
+    }
+
+    #[tokio::test]
+    async fn move_member_group_without_the_grant_appends_nothing() {
+        let (store, runtime) = member_group_chain_store().await;
+        let f = move_ids(&store).await;
+        let len = runtime.chain_length();
+        let groups_before = runtime.current_projection().groups.clone();
+        let no_grant = conn_with_scope_no_sitting("some_other_scope");
+        let resp =
+            run_move(&store, &no_grant, move_req(&f.old, &f.new, &f.kid)).await;
+        assert_eq!(error_of(&resp).class, ErrorClass::PermissionDenied);
+        assert_eq!(
+            subclass_of(error_of(&resp)),
+            Some("plugins_admin_not_granted")
+        );
+        assert_eq!(runtime.chain_length(), len);
+        assert_eq!(runtime.current_projection().groups, groups_before);
+    }
+
+    #[tokio::test]
+    async fn move_member_group_takes_the_same_step_up() {
+        let (store, runtime) = member_group_chain_store().await;
+        let f = move_ids(&store).await;
+        let auth: Arc<dyn crate::auth::AuthService> =
+            Arc::new(crate::auth::NoAuthService);
+        let session_store =
+            Arc::new(crate::auth::AuthSessionStore::with_defaults());
+        let conn = admin_conn();
+        let len = runtime.chain_length();
+        let resp = handle_move_member_group(
+            Some(&store),
+            Some(&auth),
+            &session_store,
+            None,
+            &conn,
+            move_req(&f.old, &f.new, &f.kid),
+            None,
+        )
+        .await;
+        assert_eq!(
+            subclass_of(error_of(&resp)),
+            Some("step_up_required"),
+            "a missing token reaches no store call"
+        );
+        assert_eq!(runtime.chain_length(), len);
+        let session = session_store.issue(
+            principal_for(1000),
+            "uid:1000".to_owned(),
+            None,
+        );
+        let resp = handle_move_member_group(
+            Some(&store),
+            Some(&auth),
+            &session_store,
+            None,
+            &conn,
+            move_req(&f.old, &f.new, &f.kid),
+            Some(session.token.clone()),
+        )
+        .await;
+        let (_, to) = both_of(resp);
+        assert_eq!(to.member_groups, vec![f.kid.clone()]);
+        assert_eq!(runtime.chain_length(), len + 1);
+    }
+
+    #[test]
+    fn move_member_group_is_on_the_wire_and_in_the_catalogue() {
+        let req = move_req("a", "b", "c");
+        assert_eq!(client_request_op_tag(&req), "move_member_group");
+        for bad in [
+            serde_json::json!({"op": "move_member_group",
+                "from_group_id": "a", "to_group_id": "b",
+                "member_group_id": "c", "extra": 1}),
+            serde_json::json!({"op": "move_member_group",
+                "from_group_id": "a", "to_group_id": "b"}),
+            serde_json::json!({"op": "move_member_group",
+                "group_id": "a", "member_group_id": "c"}),
+        ] {
+            assert!(serde_json::from_value::<ClientRequest>(bad).is_err());
+        }
+        let schema = crate::projection_schema::canonical_schema();
+        let op = schema
+            .iter()
+            .find(|o| o.id.as_str() == "move_member_group")
+            .expect("the catalogue lists move_member_group");
+        let sibling = schema
+            .iter()
+            .find(|o| o.id.as_str() == "remove_member_group")
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", op.capability),
+            format!("{:?}", sibling.capability),
+            "same scope as the other member group writes"
+        );
+        assert_eq!(format!("{:?}", op.audit), format!("{:?}", sibling.audit));
+    }
+
+    #[test]
+    fn the_move_member_group_arm_forwards_the_grant_and_the_step_up_token() {
+        let src = include_str!("server.rs");
+        let body = &src[..src
+            .find("\nmod tests {")
+            .or_else(|| src.find("\n#[cfg(test)]"))
+            .unwrap_or(src.len())];
+        let arm_at = body
+            .find("req @ ClientRequest::MoveMemberGroup { .. }")
+            .expect("the move_member_group arm must exist");
+        let arm_end = body[arm_at..]
+            .find(".await")
+            .map(|i| arm_at + i)
+            .expect("the arm must call its handler");
+        let arm = &body[arm_at..arm_end];
+        assert!(arm.contains("handle_move_member_group("));
+        assert!(arm.contains("conn,"), "the connection carries the grant");
+        assert!(arm.contains("req,"), "the request must be forwarded");
+        assert!(arm.contains("auth_service,"));
+        assert!(
+            arm.contains("step_up_token.map(str::to_owned),"),
+            "the step-up token must reach the handler"
+        );
+        // Its own handler: the add / remove handler does not take it.
+        let shared = &body
+            [body.find("async fn handle_member_group_request(").unwrap()..];
+        let shared = &shared[..shared.find("\n}\n").unwrap()];
+        assert!(!shared.contains("MoveMemberGroup"));
+        assert!(!shared.contains("MovedGroups"));
+    }
+
+    /// Adding and releasing a member group still return the one group
+    /// record under `group`, and neither carries the move's keys.
+    #[tokio::test]
+    async fn add_and_remove_member_group_still_return_one_group() {
+        let (store, _runtime) = member_group_chain_store().await;
+        let master = store.create("Master", &["dev-a".into()]).await.unwrap();
+        let sub = store.create("Sub", &["dev-b".into()]).await.unwrap();
+        let (m, sb) = (master.group_id.as_str(), sub.group_id.as_str());
+        let conn = admin_conn();
+        for op in ["add_member_group", "remove_member_group"] {
+            let resp =
+                run_member_group(&store, &conn, member_req(op, m, sb)).await;
+            let wire = serde_json::to_value(&resp).unwrap();
+            assert_eq!(wire["group"], serde_json::json!(true), "{op}");
+            assert_eq!(
+                wire["record"]["group_id"],
+                serde_json::json!(m),
+                "{op}"
+            );
+            for absent in ["moved_groups", "from", "to", "groups"] {
+                assert!(wire.get(absent).is_none(), "{op}: {absent}");
+            }
+        }
+    }
+
+    /// The design note names the request, its three fields, both
+    /// records, the grant and the refusal classes.
+    #[test]
+    fn the_design_note_names_the_move_member_group_request() {
+        let text = include_str!("../../../docs/engineering/MULTIROOM.md");
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "`move_member_group` request",
+            "`from_group_id`, `to_group_id` and `member_group_id`",
+            "returns both records",
+            "`moved_groups`",
+            "`plugins_admin` grant and step-up",
+            "`member_id_invalid`",
+            "`group_not_found`",
+            "`group_member_refused`",
+        ] {
+            assert!(flat.contains(needle), "the note lacks {needle}");
         }
     }
 }

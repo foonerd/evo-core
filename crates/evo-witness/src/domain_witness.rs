@@ -78,6 +78,29 @@ pub struct NetworkDeclaration {
     pub reach: NetworkReach,
 }
 
+/// What a group member is: a device, or another group. A device and
+/// a group can share an id string, so a member is named by its kind
+/// and its id together.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMemberKind {
+    /// A device member; the id is a device id.
+    Device,
+    /// A member group; the id is a group id.
+    Group,
+}
+
 /// Capabilities a relay declares it can fulfil.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,6 +197,57 @@ pub enum DomainStateOp {
         group_id: String,
         /// Device id of the member being added.
         device_id: String,
+    },
+    /// Add a group to a group. The member is a group, never a
+    /// device, so it is recorded apart from the device members.
+    /// A chain that carries this op is not readable by a steward
+    /// that predates it.
+    AddGroupToGroup {
+        /// Group that gains the member.
+        group_id: String,
+        /// Group id of the member being added.
+        member_group_id: String,
+    },
+    /// Set the delay, in milliseconds, of one member of a group. The
+    /// member is named by kind and id: a device and a group that
+    /// share an id string have separate delays. Recorded and read
+    /// back; the receiver adds this device's own device-kind delay to
+    /// its render time, and a group-kind delay is the parent delay for
+    /// the devices in that member group, and is not added as this
+    /// device's own delay. A chain that carries this op is not readable
+    /// by a steward that predates it.
+    SetMemberDelay {
+        /// Group the member belongs to.
+        group_id: String,
+        /// Whether the member is a device or a group.
+        member_kind: GroupMemberKind,
+        /// Device id or group id of the member.
+        member_id: String,
+        /// Delay in milliseconds, 0 through 2000.
+        delay_ms: u32,
+    },
+    /// Remove a group from a group's member groups. Only the
+    /// membership ends: the member group stays, with its own
+    /// members. Removing a group that is not a member is a no-op.
+    RemoveGroupFromGroup {
+        /// Group that loses the member.
+        group_id: String,
+        /// Group id of the member being removed.
+        member_group_id: String,
+    },
+    /// Move a member group from one parent group to another in one
+    /// entry. The member group stays, with its own members, and a
+    /// device member whose id equals the group id stays where it is.
+    /// The delay the source stored for the group is dropped and the
+    /// destination reads 0. A chain that carries this op is not
+    /// readable by a steward that predates it.
+    MoveGroupToGroup {
+        /// Group id of the member group being moved.
+        member_group_id: String,
+        /// Parent group that loses the member group.
+        from_group_id: String,
+        /// Parent group that gains the member group.
+        to_group_id: String,
     },
     /// Remove a member from a group.
     RemoveMemberFromGroup {
@@ -273,6 +347,10 @@ impl DomainStateOp {
             Self::DeleteGroup { .. } => "delete_group",
             Self::RenameGroup { .. } => "rename_group",
             Self::AddMemberToGroup { .. } => "add_member_to_group",
+            Self::AddGroupToGroup { .. } => "add_group_to_group",
+            Self::RemoveGroupFromGroup { .. } => "remove_group_from_group",
+            Self::MoveGroupToGroup { .. } => "move_group_to_group",
+            Self::SetMemberDelay { .. } => "set_member_delay",
             Self::RemoveMemberFromGroup { .. } => "remove_member_from_group",
             Self::MoveMember { .. } => "move_member",
             Self::SetGroupLeader { .. } => "set_group_leader",
@@ -303,6 +381,11 @@ impl DomainStateOp {
             | Self::AddMemberToGroup { device_id, .. }
             | Self::RemoveMemberFromGroup { device_id, .. }
             | Self::MoveMember { device_id, .. } => Some(device_id),
+            Self::SetMemberDelay {
+                member_kind: GroupMemberKind::Device,
+                member_id,
+                ..
+            } => Some(member_id),
             Self::SetGroupLeader {
                 leader_device_id, ..
             } => Some(leader_device_id),
@@ -317,6 +400,13 @@ impl DomainStateOp {
             Self::CreateGroup { .. }
             | Self::DeleteGroup { .. }
             | Self::RenameGroup { .. }
+            | Self::AddGroupToGroup { .. }
+            | Self::RemoveGroupFromGroup { .. }
+            | Self::MoveGroupToGroup { .. }
+            | Self::SetMemberDelay {
+                member_kind: GroupMemberKind::Group,
+                ..
+            }
             | Self::SetGroupLeaderMs { .. }
             | Self::CancelSuccessorSelection { .. }
             | Self::UnpinSourceHost { .. }
@@ -331,6 +421,9 @@ impl DomainStateOp {
             | Self::DeleteGroup { group_id, .. }
             | Self::RenameGroup { group_id, .. }
             | Self::AddMemberToGroup { group_id, .. }
+            | Self::AddGroupToGroup { group_id, .. }
+            | Self::RemoveGroupFromGroup { group_id, .. }
+            | Self::SetMemberDelay { group_id, .. }
             | Self::RemoveMemberFromGroup { group_id, .. }
             | Self::SetGroupLeader { group_id, .. }
             | Self::SetGroupLeaderMs { group_id, .. }
@@ -338,7 +431,8 @@ impl DomainStateOp {
             | Self::CancelSuccessorSelection { group_id, .. }
             | Self::PinSourceHost { group_id, .. }
             | Self::UnpinSourceHost { group_id, .. } => Some(group_id),
-            Self::MoveMember { to_group_id, .. } => Some(to_group_id),
+            Self::MoveMember { to_group_id, .. }
+            | Self::MoveGroupToGroup { to_group_id, .. } => Some(to_group_id),
             Self::AdmitPeer { .. }
             | Self::DiscardPeer { .. }
             | Self::RenamePeerDisplayName { .. }
@@ -559,6 +653,166 @@ mod tests {
             }
             .kind(),
             "create_group"
+        );
+    }
+
+    #[test]
+    fn add_group_to_group_kind_and_wire_shape() {
+        let op = DomainStateOp::AddGroupToGroup {
+            group_id: "master".into(),
+            member_group_id: "sub".into(),
+        };
+        assert_eq!(op.kind(), "add_group_to_group");
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "add_group_to_group",
+                "group_id": "master",
+                "member_group_id": "sub",
+            })
+        );
+        let back: DomainStateOp = serde_json::from_value(json).unwrap();
+        assert_eq!(back, op);
+    }
+
+    #[test]
+    fn add_group_to_group_subjects_are_the_parent_group_only() {
+        let op = DomainStateOp::AddGroupToGroup {
+            group_id: "master".into(),
+            member_group_id: "sub".into(),
+        };
+        assert_eq!(op.subject_group_id(), Some("master"));
+        assert!(op.subject_device_id().is_none());
+    }
+
+    #[test]
+    fn remove_group_from_group_kind_and_wire_shape() {
+        let op = DomainStateOp::RemoveGroupFromGroup {
+            group_id: "master".into(),
+            member_group_id: "sub".into(),
+        };
+        assert_eq!(op.kind(), "remove_group_from_group");
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "remove_group_from_group",
+                "group_id": "master",
+                "member_group_id": "sub",
+            })
+        );
+        let back: DomainStateOp = serde_json::from_value(json).unwrap();
+        assert_eq!(back, op);
+        assert_eq!(op.subject_group_id(), Some("master"));
+        assert!(op.subject_device_id().is_none());
+    }
+
+    #[test]
+    fn move_group_to_group_kind_wire_shape_and_subjects() {
+        let op = DomainStateOp::MoveGroupToGroup {
+            member_group_id: "sub".into(),
+            from_group_id: "old".into(),
+            to_group_id: "new".into(),
+        };
+        assert_eq!(op.kind(), "move_group_to_group");
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "move_group_to_group",
+                "member_group_id": "sub",
+                "from_group_id": "old",
+                "to_group_id": "new",
+            })
+        );
+        let back: DomainStateOp = serde_json::from_value(json).unwrap();
+        assert_eq!(back, op);
+        // The destination is the subject group; no device is named.
+        assert_eq!(op.subject_group_id(), Some("new"));
+        assert!(op.subject_device_id().is_none());
+    }
+
+    #[test]
+    fn set_member_delay_kind_wire_shape_and_subjects() {
+        let device = DomainStateOp::SetMemberDelay {
+            group_id: "master".into(),
+            member_kind: GroupMemberKind::Device,
+            member_id: "dev-a".into(),
+            delay_ms: 120,
+        };
+        assert_eq!(device.kind(), "set_member_delay");
+        let json = serde_json::to_value(&device).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "set_member_delay",
+                "group_id": "master",
+                "member_kind": "device",
+                "member_id": "dev-a",
+                "delay_ms": 120,
+            })
+        );
+        let back: DomainStateOp = serde_json::from_value(json).unwrap();
+        assert_eq!(back, device);
+        assert_eq!(device.subject_group_id(), Some("master"));
+        assert_eq!(device.subject_device_id(), Some("dev-a"));
+        // A group member is not a device.
+        let group = DomainStateOp::SetMemberDelay {
+            group_id: "master".into(),
+            member_kind: GroupMemberKind::Group,
+            member_id: "sub".into(),
+            delay_ms: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(&group).unwrap()["member_kind"],
+            serde_json::json!("group")
+        );
+        assert!(group.subject_device_id().is_none());
+        assert_eq!(group.subject_group_id(), Some("master"));
+    }
+
+    /// The fielded member ops keep their kind tags and field names.
+    /// A device member op never grows a group field.
+    #[test]
+    fn fielded_member_ops_keep_their_wire_shape() {
+        assert_eq!(
+            serde_json::to_value(DomainStateOp::AddMemberToGroup {
+                group_id: "g".into(),
+                device_id: "d".into(),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "kind": "add_member_to_group",
+                "group_id": "g",
+                "device_id": "d",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(DomainStateOp::RemoveMemberFromGroup {
+                group_id: "g".into(),
+                device_id: "d".into(),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "kind": "remove_member_from_group",
+                "group_id": "g",
+                "device_id": "d",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(DomainStateOp::MoveMember {
+                device_id: "d".into(),
+                from_group_id: "a".into(),
+                to_group_id: "b".into(),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "kind": "move_member",
+                "device_id": "d",
+                "from_group_id": "a",
+                "to_group_id": "b",
+            })
         );
     }
 

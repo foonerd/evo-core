@@ -237,7 +237,10 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_drains_and_returns() {
-        let cfg = OtelExporterConfig::new("http://otel-collector.invalid:4318");
+        // A closed port on this host: the connection is refused at once,
+        // with no name lookup, so how long the failed export takes does
+        // not depend on the network the test runs on.
+        let cfg = OtelExporterConfig::new("http://127.0.0.1:1");
         // Short interval so the loop spins fast.
         let cfg = OtelExporterConfig {
             batch_interval: Duration::from_millis(50),

@@ -63,8 +63,8 @@ pub mod witness;
 
 pub use chain::{ChainRecord, WitnessChain};
 pub use domain_witness::{
-    DomainStateOp, DomainWitness, NetworkDeclaration, NetworkEndpoint,
-    NetworkReach, RelayCapability,
+    DomainStateOp, DomainWitness, GroupMemberKind, NetworkDeclaration,
+    NetworkEndpoint, NetworkReach, RelayCapability,
 };
 pub use error::WitnessError;
 pub use retention::{

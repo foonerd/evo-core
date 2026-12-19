@@ -119,6 +119,36 @@ pub struct GroupRecord {
     /// Wall-clock millisecond timestamp of the most recent
     /// edit (rename, member add / remove, leader_ms set, pin).
     pub modified_at_ms: u64,
+    /// The stored delay of each current member, devices first
+    /// and then member groups, each in record order; 0 when
+    /// none is stored. A record from a steward that predates
+    /// the field decodes as an empty list.
+    #[serde(default)]
+    pub member_delays: Vec<MemberDelayRecord>,
+}
+
+/// Whether a group member is a device or a group. The tokens on
+/// the wire are `device` and `group`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberKind {
+    /// A device member; the id is a device id.
+    Device,
+    /// A member group; the id is a group id.
+    Group,
+}
+
+/// The stored delay of one group member. A device and a group
+/// that share an id string have separate entries, told apart by
+/// `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberDelayRecord {
+    /// Whether the member is a device or a group.
+    pub kind: MemberKind,
+    /// Device id or group id of the member.
+    pub member_id: String,
+    /// Delay in milliseconds, 0 through 2000.
+    pub delay_ms: u32,
 }
 
 /// Event emitted on every operator gesture that mutates a
@@ -395,10 +425,74 @@ mod tests {
             pinned_source_host: Some("dev-a".to_string()),
             leader_ms: 150,
             modified_at_ms: 1234,
+            member_delays: vec![
+                MemberDelayRecord {
+                    kind: MemberKind::Device,
+                    member_id: "dev-a".to_string(),
+                    delay_ms: 40,
+                },
+                MemberDelayRecord {
+                    kind: MemberKind::Group,
+                    member_id: "dev-a".to_string(),
+                    delay_ms: 0,
+                },
+            ],
         };
         let json = serde_json::to_string(&g).unwrap();
         let parsed: GroupRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, g);
+    }
+
+    #[test]
+    fn group_record_without_member_delays_decodes_as_empty() {
+        let json = r#"{"group_id":"abc","display_name":"Den",
+            "members":["dev-a"],"leader_ms":200,"modified_at_ms":0}"#;
+        let parsed: GroupRecord = serde_json::from_str(json).unwrap();
+        assert!(parsed.member_delays.is_empty());
+    }
+
+    #[test]
+    fn member_delay_kind_tokens_are_device_and_group() {
+        let d = MemberDelayRecord {
+            kind: MemberKind::Device,
+            member_id: "x".to_string(),
+            delay_ms: 7,
+        };
+        let g = MemberDelayRecord {
+            kind: MemberKind::Group,
+            member_id: "x".to_string(),
+            delay_ms: 9,
+        };
+        let dj = serde_json::to_value(&d).unwrap();
+        let gj = serde_json::to_value(&g).unwrap();
+        assert_eq!(dj["kind"], "device");
+        assert_eq!(gj["kind"], "group");
+        assert_eq!(dj["member_id"], "x");
+        assert_eq!(dj["delay_ms"], 7);
+        let back: MemberDelayRecord = serde_json::from_value(gj).unwrap();
+        assert_eq!(back, g);
+    }
+
+    #[test]
+    fn group_record_carries_member_delays_through_json() {
+        let g = GroupRecord {
+            group_id: "abc".to_string(),
+            display_name: "Den".to_string(),
+            members: vec!["dev-a".to_string()],
+            pinned_source_host: None,
+            leader_ms: 200,
+            modified_at_ms: 0,
+            member_delays: vec![MemberDelayRecord {
+                kind: MemberKind::Device,
+                member_id: "dev-a".to_string(),
+                delay_ms: 40,
+            }],
+        };
+        let v = serde_json::to_value(&g).unwrap();
+        assert_eq!(v["member_delays"][0]["delay_ms"], 40);
+        assert_eq!(v["member_delays"][0]["kind"], "device");
+        let back: GroupRecord = serde_json::from_value(v).unwrap();
+        assert_eq!(back, g);
     }
 
     #[test]
@@ -459,6 +553,7 @@ mod tests {
             pinned_source_host: None,
             leader_ms: 200,
             modified_at_ms: 0,
+            member_delays: Vec::new(),
         }))
         .unwrap();
         match rcv.try_recv().unwrap() {

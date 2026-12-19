@@ -623,7 +623,48 @@ The chain is the durable source of truth for:
 - **Group lifecycle**: `create_group`, `delete_group`, `rename_group`.
 - **Group membership**: `add_member_to_group`,
   `remove_member_from_group`, `move_member` (atomic; replaces
-  remove+add).
+  remove+add), `add_group_to_group`, which records a group as a
+  member of another group, `remove_group_from_group`, which ends
+  that membership and leaves the member group in place, and
+  `move_group_to_group` (`member_group_id`, `from_group_id`,
+  `to_group_id`), which moves a member group from one parent to
+  another in one entry: the member group stays with its own members,
+  a device member of the source that shares its id stays, the delay
+  the source stored for it is dropped, and the destination reads 0. A
+  move is admitted by the depth rule an add runs, with the source's
+  membership left out of the one-parent check, and is refused for a
+  group on both sides, an unknown group, a member group that is not a
+  member of the source, or a third level; it changes both groups or
+  neither. A group member is held in the group projection's
+  `member_groups`, apart from the device `members`; depth stops at two
+  levels and a group has one immediate parent. A chain that carries
+  any group-member op is not readable by a steward that predates it.
+  The group record a client reads carries `member_groups` and
+  `clock_topology` (`flat_fanout` for thirty distinct devices or fewer,
+  `two_hop` for thirty-one or more, counting the group's own devices
+  and its member groups' devices); `members` stays device ids. A
+  client admits or releases a member group with the `add_member_group`
+  and `remove_member_group` requests, which carry `group_id` and
+  `member_group_id` and return the group record; they take the same
+  `plugins_admin` grant and step-up as `add_group_member`, and a
+  refusal is `not_found` or `contract_violation`, never `internal`.
+  A client moves a member group from one parent to another with the
+  `move_member_group` request, which carries `from_group_id`,
+  `to_group_id` and `member_group_id` and returns both records, `from`
+  and `to`, under `moved_groups`; it takes the same `plugins_admin`
+  grant and step-up as `add_member_group`, and a refusal is
+  `member_id_invalid` for a blank id, `group_not_found` for an unknown
+  group, and `group_member_refused` for a member group that is not a
+  member of the source, a third level, another parent, a group on both
+  sides, or a move into itself, never `internal`.
+  `set_member_delay` (chain op and client request, `group_id`,
+  `member_kind`, `member_id`, `delay_ms` 0 to 2000) records one
+  member's delay and the group record's `member_delays` reads it
+  back. The receiver adds this device's own device-kind delay to its
+  render time, and a group-kind delay is the parent delay for the
+  devices in that member group, and is not added as this device's own
+  delay. A chain that carries the op is not readable by a steward that
+  predates it.
 - **Leader assignment**: `set_group_leader`,
   `select_successor_on_leader_removal`, `cancel_successor_selection`.
 - **Source-host pin**: `pin_source_host`, `unpin_source_host`.
@@ -874,7 +915,8 @@ rows carry no chip.
   call `discard_peer_from_domain`), `list_domain_members`,
   `list_discovered_peers`, `create_group`, `list_groups`,
   `show_group`, `rename_group`, `add_group_member`,
-  `remove_group_member`, `move_group_member`, `delete_group`,
+  `remove_group_member`, `add_member_group`, `remove_member_group`,
+  `move_member_group`, `set_member_delay`, `move_group_member`, `delete_group`,
   `set_group_leader_ms` (per-group multi-room latency budget; range
   10–5000 ms; framework default 200), `set_device_role` /
   `get_device_role` / `list_device_roles` / `clear_device_role`
