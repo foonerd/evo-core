@@ -24,6 +24,10 @@
 #     distribution catalogue and plugin manifests live in
 #     sibling evo-device-* repos not present on the CI runner.
 #     This pre-tag gate walks those siblings on the dev box.
+#   - a release tool that would push a working branch to a
+#     repository that is not private (the cut pushes the release
+#     branch of every eng checkout; the two fixtures prove the
+#     check that names each target and the push that honours it).
 #
 # Run this immediately before `git tag <release>`. The check
 # exits 0 only when every gate is clean. Exits 1 with the
@@ -84,6 +88,52 @@ fi
 # rather than the wrapper's.)
 
 # -------------------------------------------------------------
+# Gate 4a: the release tool pushes eng branches to private
+# repositories only
+# -------------------------------------------------------------
+
+log_step "Gate 4a/8: release tool push-target fixtures"
+if ! bash "${REPO_ROOT}/scripts/release/test-check-eng-push-targets.sh"; then
+    log_fail "the push-target check does not refuse what it must refuse"
+    log_fail "Fix: scripts/release/check-eng-push-targets.sh; the fixture"
+    log_fail "above named the case that went wrong."
+    exit 1
+fi
+if ! bash "${REPO_ROOT}/scripts/release/tests/cut-push-eng-refs.test.sh"; then
+    log_fail "the cut does not push eng branches through the named remote"
+    log_fail "Fix: push_eng_refs in scripts/release/cut-release.sh; the"
+    log_fail "fixture above named the case that went wrong."
+    exit 1
+fi
+if ! bash "${REPO_ROOT}/scripts/release/tests/cut-schemas-promote.test.sh"; then
+    log_fail "the cut does not publish schemas through its public checkout"
+    log_fail "with the flags the other promotes get"
+    log_fail "Fix: the schemas step of scripts/release/cut-release.sh; the"
+    log_fail "fixture above named the case that went wrong."
+    exit 1
+fi
+if ! bash "${REPO_ROOT}/scripts/release/tests/cut-boot-piece.test.sh"; then
+    log_fail "the cut does not mint the boot theme piece for its own version"
+    log_fail "Fix: the boot functions of scripts/release/cut-release.sh; the"
+    log_fail "fixture above named the case that went wrong."
+    exit 1
+fi
+if ! bash "${REPO_ROOT}/scripts/release/tests/cut-closing-line.test.sh"; then
+    log_fail "the cut's last line reports more than the run did"
+    log_fail "Fix: closing_line in scripts/release/cut-release.sh; the"
+    log_fail "fixture above named the case that went wrong."
+    exit 1
+fi
+if ! bash "${REPO_ROOT}/scripts/release/test-check-release-commits.sh"; then
+    log_fail "promote does not fix the release identity, or does not read"
+    log_fail "its outgoing commits and tag before the push"
+    log_fail "Fix: scripts/release/check-release-commits.sh and the commit step"
+    log_fail "of scripts/release/promote.sh; the fixture above named the case."
+    exit 1
+fi
+log_ok "push-target fixtures pass"
+
+# -------------------------------------------------------------
 # Gate 5: cargo-lock fresh
 # -------------------------------------------------------------
 
@@ -140,9 +190,20 @@ fi
 # Historical prose (activity logs, design documents, risk
 # narratives) is exempt. Mode fail refuses the tag when a
 # positively-claimed Status identifier is missing from HEAD source.
+#
+# Only files git tracks can satisfy a claim, so the gate answers
+# the same on this checkout and on a fresh clone of its commit. In
+# mode fail a journal that cannot be found refuses the tag. The
+# gate's own test runs first.
 # -------------------------------------------------------------
 
 log_step "Gate 7/8: scripts/preflight/check-identifier-freshness.sh (fail)"
+if ! bash "${REPO_ROOT}/scripts/release/tests/identifier-freshness.test.sh"; then
+    log_fail "the identifier check does not answer as its test requires"
+    log_fail "Fix: scripts/preflight/check-identifier-freshness.py; the"
+    log_fail "case above named what went wrong."
+    exit 1
+fi
 if ! EVO_IDENTIFIER_FRESHNESS_MODE=fail \
     bash "${REPO_ROOT}/scripts/preflight/check-identifier-freshness.sh"; then
     log_fail "identifier freshness gap on Realised Status claims"

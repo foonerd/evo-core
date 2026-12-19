@@ -22,6 +22,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
@@ -54,13 +55,26 @@ fn short_dir() -> tempfile::TempDir {
         .expect("tempdir")
 }
 
-/// A port nothing listens on.
+/// A port for one start of the steward: below the range the kernel
+/// draws on for a bind to port 0 and for outgoing connections, and
+/// given to one start only in this process. A port picked by binding
+/// port 0 and letting it go can be handed to a second start, or to a
+/// connection, before the first steward has bound it.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("local addr")
-        .port()
+    const FIRST: u32 = 20_000;
+    const COUNT: u32 = 10_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // Two runs of this file on one machine begin at different ports.
+    let origin = std::process::id() % COUNT;
+    loop {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
+        let port = u16::try_from(FIRST + (origin + step) % COUNT)
+            .expect("a port below 30000");
+        // Nothing else on the machine holds it.
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// The steward binary, running over one state directory.

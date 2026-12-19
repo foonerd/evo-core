@@ -130,6 +130,15 @@ PUBLIC_TAG_EXISTS=0
 # header before changing this.
 TOOLCHAIN="${CARGO_TOOLCHAIN:-1.85}"
 
+# Every commit and tag this script makes carries the release
+# identity, whatever the checkout or the machine is set to.
+RELEASE_COMMIT_NAME="Just a nerd"
+RELEASE_COMMIT_EMAIL="157698061+foonerd@users.noreply.github.com"
+export GIT_AUTHOR_NAME="${RELEASE_COMMIT_NAME}"
+export GIT_AUTHOR_EMAIL="${RELEASE_COMMIT_EMAIL}"
+export GIT_COMMITTER_NAME="${RELEASE_COMMIT_NAME}"
+export GIT_COMMITTER_EMAIL="${RELEASE_COMMIT_EMAIL}"
+
 print_usage() {
     sed -n '2,/^# Refuses/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
@@ -334,6 +343,13 @@ if ! git rev-parse --verify --quiet "refs/tags/${PREV_TAG}" >/dev/null; then
 fi
 
 cd "${ENG_REPO_ROOT}"
+
+# The leak step reads the private identifier list. Refuse now, not
+# after the staging build, when it cannot be read.
+if [[ -z "${EVO_PRIVATE_IDENTIFIER_LIST:-}" || ! -r "${EVO_PRIVATE_IDENTIFIER_LIST}" ]]; then
+    log_error "EVO_PRIVATE_IDENTIFIER_LIST must name the private identifier list; the leak step cannot run without it"
+    exit 3
+fi
 
 log_step "Preconditions OK"
 log_step "  eng tag:        ${TAG}"
@@ -677,6 +693,20 @@ log_step "Step 8/8: Applying staging to public main"
         git tag "${TAG}"
     fi
 )
+
+# What is about to be published besides the tree: the commits this
+# run adds to the public branch, and the tag. Read before the
+# no-push exit too, because a reviewed checkout is pushed by hand.
+OUTGOING_BASE="refs/tags/${PREV_TAG}"
+if git -C "${PUBLIC_REPO}" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    OUTGOING_BASE="refs/remotes/origin/main"
+fi
+if ! bash "${ENG_REPO_ROOT}/scripts/release/check-release-commits.sh" \
+    --repo "${PUBLIC_REPO}" --range "${OUTGOING_BASE}..HEAD" --tag "${TAG}" \
+    --name "${RELEASE_COMMIT_NAME}" --email "${RELEASE_COMMIT_EMAIL}"; then
+    log_error "the commit or the tag about to be published did not pass; nothing was pushed"
+    exit 4
+fi
 
 log_step "Public main updated; tag ${TAG} created locally"
 

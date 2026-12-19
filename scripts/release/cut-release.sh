@@ -12,7 +12,11 @@
 #        schemas → core → audio → evo-ui → evo-kiosk
 #      Each promote pushes public tag AND creates GitHub Release
 #      vV on that sibling. Tag alone is refused.
-#   4. Dispatches public foonerd/evo-device-audio cut.yml with
+#   4. Writes V into the public evo-device-boot checkout, publishes
+#      that one commit and has that repository's workflow mint the
+#      boot theme piece for V. cut.yml waits for that slot and does
+#      not mint it.
+#   5. Dispatches public foonerd/evo-device-audio cut.yml with
 #      tag + channel (sibling Releases belt-check → pieces →
 #      wait → bake → channel __cut__)
 #
@@ -39,8 +43,19 @@
 #
 # --config is a TOML file naming the eng and public checkout paths
 # per repo + artefacts + signing keys. See cut-release.example.toml.
+# evo-device-boot has a public checkout only: its repository has no
+# private twin, and the cut publishes one file there, VERSION.
+# Per repo it may also name `eng_remote`: the git remote, in the eng
+# checkout, that is the repo's private repository. It defaults to
+# origin; `none` says there is no private repository and nothing is
+# pushed from that eng checkout. The cut refuses, before it writes
+# anything and again at the push, unless every such remote is shown
+# to be a private repository (check-eng-push-targets.sh).
+# `guard.private_identifier_list` names the file the leak gates of
+# every repo read their private classes from; it lives outside every
+# repository, and the cut stops without it.
 #
-# --prev-tag is forwarded to every source-tree promote. Point releases
+# --prev-tag is forwarded to every promote. Point releases
 # must pass the last honest closed cut so auto-derive cannot latch onto premature shells.
 #
 # --allow-retag is required when a public tag of the same name
@@ -155,6 +170,9 @@ PY
 }
 
 SCHEMAS_ENG=$(get_config repos.evo-catalogue-schemas.eng)
+SCHEMAS_PUB=$(try_config repos.evo-catalogue-schemas.public)
+[[ -n "${SCHEMAS_PUB}" ]] \
+    || die "config must name repos.evo-catalogue-schemas.public: the schemas release is published to its public repository as one commit, like the others"
 SCHEMAS_ARTS=$(get_config repos.evo-catalogue-schemas.artefacts)
 
 CORE_ENG=$(get_config repos.evo-core.eng)
@@ -182,27 +200,67 @@ esac
 KIOSK_ENG=$(get_config repos.evo-kiosk.eng)
 KIOSK_PUB=$(get_config repos.evo-kiosk.public)
 
+BOOT_PUB=$(try_config repos.evo-device-boot.public)
+[[ -n "${BOOT_PUB}" ]] \
+    || die "config must name repos.evo-device-boot.public: the cut mints the boot theme piece for its own version, and cut.yml waits for that slot"
+BOOT_REPO="foonerd/evo-device-boot"
+BOOT_URL="https://github.com/${BOOT_REPO}.git"
+# Main of the public boot repository as the check read it; the
+# outgoing commit is measured from here.
+BOOT_BASE=""
+
+# The remote each eng checkout pushes its cut branch to. Never
+# assumed to be private: check-eng-push-targets.sh asks.
+eng_remote() {
+    local named
+    named=$(try_config "repos.$1.eng_remote")
+    printf '%s' "${named:-origin}"
+}
+SCHEMAS_ENG_REMOTE=$(eng_remote evo-catalogue-schemas)
+CORE_ENG_REMOTE=$(eng_remote evo-core)
+AUDIO_ENG_REMOTE=$(eng_remote evo-device-audio)
+if [[ -n "$(try_config repos.evo-ui.eng)" ]]; then
+    UI_ENG_REMOTE=$(eng_remote evo-ui)
+else
+    UI_ENG_REMOTE=$(eng_remote evo-device-audio-ui)
+fi
+KIOSK_ENG_REMOTE=$(eng_remote evo-kiosk)
+[[ "${KIOSK_ENG_REMOTE}" != "none" ]] \
+    || die "repos.evo-kiosk.eng_remote must name the private kiosk repository: the kiosk piece checks the cut's tag out of it"
+ENG_PUSH_TARGETS=(
+    "${SCHEMAS_ENG}=${SCHEMAS_ENG_REMOTE}"
+    "${CORE_ENG}=${CORE_ENG_REMOTE}"
+    "${AUDIO_ENG}=${AUDIO_ENG_REMOTE}"
+    "${UI_ENG}=${UI_ENG_REMOTE}"
+    "${KIOSK_ENG}=${KIOSK_ENG_REMOTE}"
+)
+
 RELEASE_KEY=$(get_config signing.release_key)
 ACCEPTANCE_KEY=$(get_config signing.acceptance_key)
 ACCEPTANCE_PUB=$(get_config signing.acceptance_public_key)
 
-for path in "${SCHEMAS_ENG}" "${SCHEMAS_ARTS}" "${CORE_ENG}" "${CORE_PUB}" \
+for path in "${SCHEMAS_ENG}" "${SCHEMAS_PUB}" "${SCHEMAS_ARTS}" "${CORE_ENG}" "${CORE_PUB}" \
              "${AUDIO_ENG}" "${AUDIO_PUB}" "${AUDIO_ARTS}" \
-             "${UI_ENG}" "${UI_PUB}" "${KIOSK_ENG}" "${KIOSK_PUB}"; do
+             "${UI_ENG}" "${UI_PUB}" "${KIOSK_ENG}" "${KIOSK_PUB}" "${BOOT_PUB}"; do
     # Worktrees use a .git file, not a directory.
     git -C "${path}" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
         || die "not a git checkout: ${path}"
 done
 [[ -r "${RELEASE_KEY}" ]] || die "release key not readable"
+
+# Every repo's pre-tag check and promote read the private identifier
+# list and fail without it. The config names the file; it is handed
+# on in the environment.
+EVO_PRIVATE_IDENTIFIER_LIST=$(get_config guard.private_identifier_list)
+[[ -r "${EVO_PRIVATE_IDENTIFIER_LIST}" ]] || die "private identifier list not readable (guard.private_identifier_list)"
+export EVO_PRIVATE_IDENTIFIER_LIST
 [[ -r "${ACCEPTANCE_KEY}" ]] || die "acceptance key not readable"
 [[ -r "${ACCEPTANCE_PUB}" ]] || die "acceptance public key not readable"
 
+# The same flags go to every promote, the schemas one included.
 PROMOTE_FLAGS=()
-SCHEMAS_PROMOTE_FLAGS=()
-(( DRY_RUN == 1 )) && { PROMOTE_FLAGS+=(--dry-run); SCHEMAS_PROMOTE_FLAGS+=(--dry-run); }
-(( NO_PUSH == 1 )) && { PROMOTE_FLAGS+=(--no-push); SCHEMAS_PROMOTE_FLAGS+=(--no-push); }
-# --allow-retag / --prev-tag are source-tree promote flags.
-# schemas promote is artefacts-only and refuses unknown args.
+(( DRY_RUN == 1 )) && PROMOTE_FLAGS+=(--dry-run)
+(( NO_PUSH == 1 )) && PROMOTE_FLAGS+=(--no-push)
 (( ALLOW_RETAG == 1 )) && PROMOTE_FLAGS+=(--allow-retag)
 if [[ -n "${PREV_TAG}" ]]; then
     PROMOTE_FLAGS+=(--prev-tag "${PREV_TAG}")
@@ -292,9 +350,10 @@ tag_cut_tip() {
 
 watch_workflow_run() {
     local repo="$1" workflow="$2" label="$3" since_epoch="$4"
-    local run_id cand waited
+    local run_id cand waited refused
     run_id=""
     waited=0
+    refused=0
     # The Actions list lags the dispatch. Comparing the single newest
     # id for three minutes refused a cut whose run had already started.
     # Scan recent workflow_dispatch runs and take one created at or
@@ -302,11 +361,17 @@ watch_workflow_run() {
     for _ in $(seq 1 180); do
         sleep 5
         waited=$((waited + 5))
-        cand="$(gh run list --repo "${repo}" --workflow="${workflow}" \
+        # A refused list (rate limit, HTTP 403) is not a failed cut:
+        # the run exists and the next list can see it. Read the list
+        # again; the bound below is the only way out without an id.
+        if ! cand="$(gh run list --repo "${repo}" --workflow="${workflow}" \
             --event workflow_dispatch --limit 20 \
             --json databaseId,createdAt \
-            --jq '[.[] | select((.createdAt | fromdateiso8601) >= '"${since_epoch}"')] | sort_by(.createdAt) | last | .databaseId // empty')" \
-            || die "could not list ${workflow} runs"
+            --jq '[.[] | select((.createdAt | fromdateiso8601) >= '"${since_epoch}"')] | sort_by(.createdAt) | last | .databaseId // empty')"; then
+            cand=""
+            refused=$((refused + 1))
+            log "listing ${workflow} runs was refused (${refused}); reading the list again"
+        fi
         if [[ -n "${cand}" ]]; then
             run_id="${cand}"
             break
@@ -315,10 +380,44 @@ watch_workflow_run() {
             log "still waiting for ${label} (${waited}s)"
         fi
     done
-    [[ -n "${run_id}" ]] || die "no ${label} run appeared for ${workflow}"
+    [[ -n "${run_id}" ]] || die "no ${label} run appeared for ${workflow} (${refused} list reads refused)"
     log "watching ${label} run ${run_id}"
-    gh run watch "${run_id}" --repo "${repo}" --exit-status \
-        || die "${label} run ${run_id} failed"
+    watch_run_to_conclusion "${repo}" "${run_id}" "${label}"
+}
+
+# Follow one dispatched run to its conclusion. gh run watch exits
+# non-zero for a failed run and also when the Actions API refuses one
+# of its polls (rate limit, HTTP 403) while the run is still going.
+# Only the run's own conclusion tells the two apart, so a non-zero
+# watch reads the same run id with gh run view until it has one.
+# Success passes. Any other conclusion fails the cut. The run is
+# never dispatched again from here.
+WATCH_VIEW_POLL_SECS="${WATCH_VIEW_POLL_SECS:-30}"
+WATCH_VIEW_MAX_POLLS="${WATCH_VIEW_MAX_POLLS:-480}"
+watch_run_to_conclusion() {
+    local repo="$1" run_id="$2" label="$3" state polls=0
+    if gh run watch "${run_id}" --repo "${repo}" --exit-status; then
+        return 0
+    fi
+    log "the watch of ${label} run ${run_id} ended non-zero; reading the run's conclusion"
+    while (( polls < WATCH_VIEW_MAX_POLLS )); do
+        if state="$(gh run view "${run_id}" --repo "${repo}" \
+            --json status,conclusion \
+            --jq '.status + " " + (.conclusion // "")' 2>/dev/null)"; then
+            case "${state}" in
+                "completed success")
+                    log "${label} run ${run_id} concluded success"
+                    return 0
+                    ;;
+                "completed "*)
+                    die "${label} run ${run_id} failed (${state#completed })"
+                    ;;
+            esac
+        fi
+        polls=$((polls + 1))
+        sleep "${WATCH_VIEW_POLL_SECS}"
+    done
+    die "${label} run ${run_id} had no conclusion after ${WATCH_VIEW_MAX_POLLS} reads"
 }
 
 # Gaps in the workflow text cut.yml will dispatch. Empty output means
@@ -353,6 +452,140 @@ refuse_public_mint_before_wait() {
         die "public refs/tags/${TAG} publish-pieces.yml cannot mint the updater helpers wait-slots requires (${gaps//$'\n'/; }). promote keeps this public file and strips the eng workflow. Refusing before the 7200s wait."
     fi
     log "public refs/tags/${TAG} publish-pieces.yml builds and stages both updater helpers"
+}
+
+# The cut's bundle is composed from one slot per piece, each minted
+# for the cut it ships in. The boot theme has no promote: its
+# repository is public only, and its workflow mints the slot named by
+# its VERSION file. Before the cut writes anything anywhere, the
+# checkout must be built on that repository's main as it stands now,
+# carrying nothing of its own but a VERSION commit of an earlier run.
+# The repository is reached by its address, never through a remote
+# name of the checkout, and the checkout is known by what it holds.
+#
+# It is called on the left of `||`, where `set -e` is not in force:
+# every step that can fail is answered here.
+check_boot_checkout() {
+    local branch status remote_main changed
+    branch="$(git -C "${BOOT_PUB}" branch --show-current || true)"
+    if [[ "${branch}" != "main" ]]; then
+        echo "evo-device-boot: on branch '${branch:-<detached>}', not main" >&2
+        return 1
+    fi
+    if ! status="$(git -C "${BOOT_PUB}" status --porcelain)"; then
+        echo "evo-device-boot: the state of the checkout could not be read" >&2
+        return 1
+    fi
+    if [[ -n "${status}" ]]; then
+        echo "evo-device-boot: working tree is not clean" >&2
+        return 1
+    fi
+    if [[ ! -f "${BOOT_PUB}/VERSION" ]]; then
+        echo "evo-device-boot: no VERSION file" >&2
+        return 1
+    fi
+    remote_main="$(git -C "${BOOT_PUB}" ls-remote "${BOOT_URL}" refs/heads/main | cut -f1)" || remote_main=""
+    if [[ -z "${remote_main}" ]]; then
+        echo "evo-device-boot: could not read main of ${BOOT_REPO}" >&2
+        return 1
+    fi
+    if ! git -C "${BOOT_PUB}" cat-file -e "${remote_main}^{commit}" 2>/dev/null; then
+        echo "evo-device-boot: the checkout does not hold main of ${BOOT_REPO}: it is behind it, or another repository" >&2
+        return 1
+    fi
+    if ! git -C "${BOOT_PUB}" merge-base --is-ancestor "${remote_main}" HEAD; then
+        echo "evo-device-boot: the checkout is not built on main of ${BOOT_REPO}" >&2
+        return 1
+    fi
+    if ! changed="$(git -C "${BOOT_PUB}" diff --name-only "${remote_main}" HEAD)"; then
+        echo "evo-device-boot: the outgoing commits could not be read" >&2
+        return 1
+    fi
+    if [[ -n "${changed}" && "${changed}" != "VERSION" ]]; then
+        echo "evo-device-boot: the checkout holds commits that change more than VERSION" >&2
+        return 1
+    fi
+    BOOT_BASE="${remote_main}"
+}
+
+# Write V into the boot checkout as one commit, and read what that
+# commit would publish: one file, VERSION, under the release
+# identity. A checkout that already holds V gets no commit. Nothing
+# leaves the machine here.
+write_boot_version() {
+    log "evo-device-boot: write cut(${CUT_V})"
+    if (( DRY_RUN == 1 )); then
+        log "evo-device-boot: dry-run — would write VERSION ${CUT_V}"
+        return 0
+    fi
+    [[ -n "${BOOT_BASE}" ]] \
+        || die "evo-device-boot: the checkout was not checked against ${BOOT_REPO}; nothing was written"
+    # The subshell stands on the left of `||`, where `set -e` is not
+    # in force: every step that can fail is answered here.
+    (
+        cd "${BOOT_PUB}" || exit 1
+        printf '%s\n' "${CUT_V}" > VERSION || exit 1
+        status="$(git status --porcelain)" || exit 1
+        if [[ -n "${status}" ]]; then
+            git add VERSION || exit 1
+            GIT_AUTHOR_NAME="${CUT_COMMIT_NAME}" \
+                GIT_AUTHOR_EMAIL="${CUT_COMMIT_EMAIL}" \
+                GIT_COMMITTER_NAME="${CUT_COMMIT_NAME}" \
+                GIT_COMMITTER_EMAIL="${CUT_COMMIT_EMAIL}" \
+                git commit -q --signoff -m "release ${TAG}" || exit 1
+        fi
+        changed="$(git diff --name-only "${BOOT_BASE}" HEAD)" || exit 1
+        if [[ -n "${changed}" && "${changed}" != "VERSION" ]]; then
+            echo "evo-device-boot: the outgoing commits change more than VERSION" >&2
+            exit 1
+        fi
+        bash "${SCRIPT_DIR}/check-release-commits.sh" \
+            --repo "${BOOT_PUB}" --range "${BOOT_BASE}..HEAD" \
+            --name "${CUT_COMMIT_NAME}" --email "${CUT_COMMIT_EMAIL}" || exit 1
+    ) || die "evo-device-boot: writing the cut version failed, or its commit did not pass; nothing was pushed"
+}
+
+# Publish the VERSION commit and have the boot repository's workflow
+# mint the slot. The push goes to the repository's address and is
+# never forced. That workflow leaves a slot that exists as it is, so
+# a second run for the same V is safe.
+publish_boot_piece() {
+    log "=== Boot theme piece for ${TAG} ==="
+    if (( DRY_RUN == 1 )) || (( NO_PUSH == 1 )); then
+        log "dry-run/no-push — would push evo-device-boot main and mint the boot theme piece"
+        return 0
+    fi
+    git -C "${BOOT_PUB}" push "${BOOT_URL}" refs/heads/main:refs/heads/main \
+        || die "evo-device-boot: push of main failed"
+    if (( SKIP_PUBLIC_CUT == 1 )); then
+        log "skip-public-cut set; boot theme piece not minted"
+        return 0
+    fi
+    command -v gh >/dev/null || die "gh CLI required to mint the boot theme piece"
+    local since_epoch
+    since_epoch="$(( $(date -u +%s) - 30 ))"
+    log "dispatch publish-pieces.yml on ${BOOT_REPO}"
+    gh workflow run publish-pieces.yml \
+        --repo "${BOOT_REPO}" \
+        --ref main \
+        -f scope=all \
+        || die "failed to dispatch publish-pieces.yml on ${BOOT_REPO}"
+    watch_workflow_run "${BOOT_REPO}" publish-pieces.yml "boot theme piece" "${since_epoch}"
+    log "boot theme piece minted for ${TAG}"
+}
+
+# The last line of a run says what that run did, and no more: a
+# rehearsal that pushed nothing does not report a public build.
+closing_line() {
+    if (( DRY_RUN == 1 )); then
+        echo "PASS. Dry run of cut(${CUT_V}) for ${TAG}: nothing was pushed and no public build was started."
+    elif (( NO_PUSH == 1 )); then
+        echo "PASS. cut(${CUT_V}) made in the local checkouts for ${TAG}: nothing was pushed and no public build was started."
+    elif (( SKIP_PUBLIC_CUT == 1 )); then
+        echo "PASS. cut(${CUT_V}) promoted and pushed for ${TAG}: the boot theme piece and public cut.yml were not started."
+    else
+        echo "PASS. cut(${CUT_V}) complete: eng promote, boot theme piece, public pieces and bake for ${TAG}."
+    fi
 }
 
 dispatch_public_cut() {
@@ -391,7 +624,8 @@ log "  2. evo-core"
 log "  3. evo-device-audio"
 log "  4. evo-ui"
 log "  5. evo-kiosk"
-log "  6. public cut.yml (sibling Releases → pieces → bake → channel ${CHANNEL})"
+log "  6. evo-device-boot VERSION and its boot theme piece"
+log "  7. public cut.yml (sibling Releases → pieces → bake → channel ${CHANNEL})"
 log "Tag: ${TAG}"
 log "Channel: ${CHANNEL}"
 log "Prev-tag: ${PREV_TAG:-<auto>}"
@@ -405,6 +639,10 @@ log "=== Step 0: eng checkouts on ${TAG} ==="
 bash "${SCRIPT_DIR}/check-cut-checkouts.sh" "${TAG}" \
     "${SCHEMAS_ENG}" "${CORE_ENG}" "${AUDIO_ENG}" "${UI_ENG}" "${KIOSK_ENG}" \
     || die "every eng checkout must be on branch ${TAG} with a clean tree before the cut writes anything"
+bash "${SCRIPT_DIR}/check-eng-push-targets.sh" "${ENG_PUSH_TARGETS[@]}" \
+    || die "an eng checkout would push to a repository that is not shown to be private; name the private remote as repos.<repo>.eng_remote"
+check_boot_checkout \
+    || die "the evo-device-boot checkout must be on main, clean and built on main of ${BOOT_REPO} before the cut writes anything"
 commit_cut_version_and_tag "${AUDIO_ENG}" "evo-device-audio (eng)" \
     "${AUDIO_ENG}/scripts/release/set-cut-version.sh"
 commit_cut_version_and_tag "${UI_ENG}" "evo-ui-eng" \
@@ -412,6 +650,7 @@ commit_cut_version_and_tag "${UI_ENG}" "evo-ui-eng" \
 commit_cut_version_and_tag "${KIOSK_ENG}" "evo-kiosk-eng" ""
 tag_cut_tip "${SCHEMAS_ENG}" "evo-catalogue-schemas"
 tag_cut_tip "${CORE_ENG}" "evo-core (eng)"
+write_boot_version
 
 # ---- Step 1: evo-catalogue-schemas ----
 
@@ -426,10 +665,11 @@ if [[ ! -f "${SCHEMAS_ARTS}/channels/${SCHEMAS_CHANNEL}.toml" ]]; then
 fi
 (cd "${SCHEMAS_ENG}" && bash scripts/release/promote.sh \
     --tag "${TAG}" \
+    --public-repo "${SCHEMAS_PUB}" \
     --artefacts-repo "${SCHEMAS_ARTS}" \
     --channel "${SCHEMAS_CHANNEL}" \
     --signing-key "${RELEASE_KEY}" \
-    "${SCHEMAS_PROMOTE_FLAGS[@]+"${SCHEMAS_PROMOTE_FLAGS[@]}"}") || die "evo-catalogue-schemas promote failed"
+    "${PROMOTE_FLAGS[@]+"${PROMOTE_FLAGS[@]}"}") || die "evo-catalogue-schemas promote failed"
 
 # ---- Step 2: evo-core ----
 
@@ -489,26 +729,43 @@ run_pre_tag_check "${KIOSK_ENG}" "evo-kiosk-eng"
 # The kiosk piece checks out foonerd/evo-kiosk-eng at this tag.
 # Public promote pushes evo-kiosk, not that eng remote. The eng
 # branch carries the version commit; the tag is what the piece checks out.
-log "push eng branches ${TAG}"
-if (( DRY_RUN == 1 )) || (( NO_PUSH == 1 )); then
-    log "dry-run/no-push — would push eng branches ${TAG}"
-else
-    for eng in "${SCHEMAS_ENG}" "${CORE_ENG}" "${AUDIO_ENG}" "${UI_ENG}" "${KIOSK_ENG}"; do
-        git -C "${eng}" push origin "refs/heads/${TAG}:refs/heads/${TAG}" \
+# Every eng ref leaves through the remote named for its checkout,
+# and only after each of those remotes has again been shown to be a
+# private repository. Nothing is pushed if one is not.
+push_eng_refs() {
+    local target eng remote
+    bash "${SCRIPT_DIR}/check-eng-push-targets.sh" "${ENG_PUSH_TARGETS[@]}" \
+        || die "an eng checkout would push to a repository that is not shown to be private; nothing was pushed"
+    for target in "${ENG_PUSH_TARGETS[@]}"; do
+        eng="${target%=*}"
+        remote="${target##*=}"
+        if [[ "${remote}" == "none" ]]; then
+            log "$(basename "${eng}"): no private repository; branch ${TAG} is not pushed"
+            continue
+        fi
+        git -C "${eng}" push "${remote}" "refs/heads/${TAG}:refs/heads/${TAG}" \
             || die "$(basename "${eng}"): push of branch ${TAG} failed"
     done
     # The kiosk piece checks this tag out. A same-named branch must not be
     # the only ref on the remote.
-    (
-        cd "${KIOSK_ENG}"
-        if (( ALLOW_RETAG == 1 )); then
-            git push --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
-        else
-            git push origin "refs/tags/${TAG}:refs/tags/${TAG}"
-        fi
-    ) || die "evo-kiosk-eng: push of tag ${TAG} failed"
+    if (( ALLOW_RETAG == 1 )); then
+        git -C "${KIOSK_ENG}" push --force "${KIOSK_ENG_REMOTE}" "refs/tags/${TAG}:refs/tags/${TAG}" \
+            || die "evo-kiosk-eng: push of tag ${TAG} failed"
+    else
+        git -C "${KIOSK_ENG}" push "${KIOSK_ENG_REMOTE}" "refs/tags/${TAG}:refs/tags/${TAG}" \
+            || die "evo-kiosk-eng: push of tag ${TAG} failed"
+    fi
+}
+
+log "push eng branches ${TAG}"
+if (( DRY_RUN == 1 )) || (( NO_PUSH == 1 )); then
+    log "dry-run/no-push — would push eng branches ${TAG}"
+else
+    push_eng_refs
 fi
+
+publish_boot_piece
 
 dispatch_public_cut
 
-log "PASS. cut(${CUT_V}) complete: eng promote + public pieces/bake for ${TAG}."
+log "$(closing_line)"

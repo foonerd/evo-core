@@ -27,15 +27,64 @@
 #      the framework. Source code should describe the framework's
 #      current behaviour, not its release history.
 #
+# Private identifiers are a second class, and none of them is
+# written here: the addresses, host names, accounts and network
+# names of the infrastructure a release is validated on, and
+# maintainer contact details. A gate that spells them out publishes
+# them. They are read from the private identifier list (see
+# private-identifiers.sh) and looked for in every file of the tree,
+# whatever its directory or extension, the guard scripts included,
+# and in the path names. A release step that cannot read the list
+# fails.
+#
+# Usage:
+#   check-public-leaks.sh [--public-classes-only]
+#
+# --public-classes-only skips the private classes and says so in the
+# verdict. It is for a checkout that cannot hold the private list,
+# such as a contributor's clone of the public repository. No release
+# step passes it.
+#
 # Exits 0 when clean. Exits 1 with a punch list when any pattern
-# matches. Patterns are intentionally tight: this gate is a
-# discipline reinforcement, not a style checker, and false positives
-# are worse than false negatives at this scope.
+# matches, when the private identifier list cannot be read, or when
+# the tree holds no file to read. Exits 2 on a usage error. The
+# journal-voice patterns are intentionally tight: for them this gate
+# is a discipline reinforcement, not a style checker, and false
+# positives are worse than false negatives at this scope.
 
 set -eo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
+
+# The name the private identifier list knows this repository by.
+GATE_REPO="evo-core"
+
+# shellcheck source=scripts/preflight/private-identifiers.sh
+source "${REPO_ROOT}/scripts/preflight/private-identifiers.sh"
+
+PUBLIC_ONLY=0
+case "${1:-}" in
+    "") ;;
+    --public-classes-only) PUBLIC_ONLY=1 ;;
+    *)
+        echo "usage: check-public-leaks.sh [--public-classes-only]" >&2
+        exit 2
+        ;;
+esac
+
+# The private classes are read before anything is scanned: a release
+# step that cannot read them has no business reporting on the rest.
+PRIVATE_LABELS=()
+PRIVATE_PATTERNS=()
+if [[ ${PUBLIC_ONLY} -eq 0 ]]; then
+    if ! load_private_identifiers "${GATE_REPO}"; then
+        echo "public-leak check: FAILED, the private identifier list could not be read." >&2
+        echo "Every release step reads it. --public-classes-only is for a checkout" >&2
+        echo "that cannot hold the list, and proves the journal-voice classes only." >&2
+        exit 1
+    fi
+fi
 
 # Scopes to scan. Excludes the engineering-side journal repo
 # (which is a sibling, not under this repo) and the test-data
@@ -158,6 +207,52 @@ scan_pattern \
     "GAPS document references — rewrite descriptively" \
     '\bGAPS\b'
 
+# Private identifiers: every file of the tree. In a git checkout
+# that is every committed path; in a plain directory, such as the
+# staging tree a promote extracts from the tag, every file found
+# there. Which of the two this is is decided by whether this
+# directory is the top of a git checkout, never by whether a listing
+# came back empty: an empty listing is a failure, not a pass.
+ALL_FILES=()
+if [[ ${PUBLIC_ONLY} -eq 0 ]]; then
+    top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -n "${top}" && "$(cd "${top}" && pwd -P)" == "$(pwd -P)" ]]; then
+        SUBJECT="committed paths"
+        mapfile -d '' -t ALL_FILES < <(git ls-files -z)
+    else
+        SUBJECT="files"
+        mapfile -d '' -t ALL_FILES < <(find . -name .git -prune -o -type f -print0 \
+            | sed -z 's#^\./##' | sort -z)
+    fi
+    if [[ ${#ALL_FILES[@]} -eq 0 ]]; then
+        echo "public-leak check: FAILED, no file to scan (${SUBJECT})." >&2
+        echo "A gate that read nothing has shown nothing." >&2
+        exit 1
+    fi
+fi
+
+scan_private() {
+    local label="$1" pattern="$2" hits names
+    hits=$(printf '%s\0' "${ALL_FILES[@]}" \
+        | xargs -0 grep -HnIE -- "${pattern}" 2>/dev/null || true)
+    # The path names themselves: a published tree publishes them too.
+    names=$(printf '%s\n' "${ALL_FILES[@]}" | grep -E -- "${pattern}" || true)
+    if [[ -n "${names}" ]]; then
+        names=$(printf '%s\n' "${names}" | sed 's/^/(path name) /')
+        hits="${hits:+${hits}
+}${names}"
+    fi
+    if [[ -n "${hits}" ]]; then
+        FAILURES+=("=== ${label} ===")
+        FAILURES+=("${hits}")
+        FAILURES+=("")
+    fi
+}
+
+for i in "${!PRIVATE_PATTERNS[@]}"; do
+    scan_private "${PRIVATE_LABELS[$i]}" "${PRIVATE_PATTERNS[$i]}"
+done
+
 if [[ ${#FAILURES[@]} -gt 0 ]]; then
     echo
     echo "PUBLIC-LEAK CHECK FAILED."
@@ -174,4 +269,8 @@ if [[ ${#FAILURES[@]} -gt 0 ]]; then
     exit 1
 fi
 
-echo "public-leak check: clean."
+if [[ ${PUBLIC_ONLY} -eq 1 ]]; then
+    echo "public-leak check: clean (private identifier list not read: journal-voice classes only)."
+else
+    echo "public-leak check: clean (${#PRIVATE_PATTERNS[@]} private identifier classes read over ${#ALL_FILES[@]} ${SUBJECT})."
+fi

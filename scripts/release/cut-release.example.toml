@@ -3,11 +3,19 @@
 # Example configuration for scripts/release/cut-release.sh.
 # Copy to a private location (paths are internal) and pass via --config.
 #
-# Order: schemas → core → audio → evo-ui → evo-kiosk.
+# Order: schemas → core → audio → evo-ui → evo-kiosk, then the
+# evo-device-boot piece.
+#
+# eng_remote (optional, per repo) names the git remote in the eng
+# checkout that is the repo's private repository. The cut pushes the
+# cut branch there. Default: origin. "none": the repo has no private
+# repository and nothing is pushed from its eng checkout. The cut
+# refuses unless every named remote is a private repository.
 # Do not point UI public at evo-device-audio-ui (retired for shipping glass).
 
 [repos.evo-catalogue-schemas]
-eng = "/path/to/evo-catalogue-schemas"
+eng = "/path/to/evo-catalogue-schemas-eng"
+public = "/path/to/evo-catalogue-schemas"
 artefacts = "/path/to/evo-catalogue-schemas-artefacts"
 
 [repos.evo-core]
@@ -16,6 +24,7 @@ public = "/path/to/evo-core"
 
 [repos.evo-device-audio]
 eng = "/path/to/evo-device-audio"
+eng_remote = "eng"
 public = "/path/to/evo-device-audio-public"
 artefacts = "/path/to/evo-device-audio-artefacts"
 
@@ -27,7 +36,18 @@ public = "/path/to/evo-ui"
 eng = "/path/to/evo-kiosk-eng"
 public = "/path/to/evo-kiosk"
 
+# The boot theme repository is public only. The cut writes its
+# VERSION, publishes that commit and has its workflow mint the piece.
+[repos.evo-device-boot]
+public = "/path/to/evo-device-boot"
+
 [signing]
 release_key = "/path/to/evo-core-release-signing-private.pem"
 acceptance_key = "/path/to/evo-acceptance-signing-private.pem"
 acceptance_public_key = "/path/to/evo-acceptance-signing-public.pem"
+
+[guard]
+# The private identifier list: the strings no repository may publish.
+# The leak gates of every repo read their private classes from it and
+# fail without it. Keep it outside every repository.
+private_identifier_list = "/path/to/private-identifiers.tsv"

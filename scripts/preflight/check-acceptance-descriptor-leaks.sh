@@ -19,15 +19,10 @@
 #      overlay on top and refuses to start if `REPLACE_ME`
 #      sentinels survive the merge.
 #
-#   2. No `.toml` / `.yml` / `.yaml` / `.sh` / `.py` file in the
-#      tree (excluding under `acceptance/targets/*.local.toml`,
-#      which is gitignored and unreachable from `git ls-files`)
-#      may carry a literal `192.0.2.*` IP. The validation-rig
-#      address book is canonical operator infrastructure and must
-#      not bleed into the committed source.
-#
-#   3. No file may carry a literal `evouser@` user/host pair.
-#      Same rationale: operator-specific.
+# The addresses and accounts of real hosts are not this script's
+# business and are not written in it: they are private identifiers,
+# and check-public-leaks.sh looks for them in every file of the tree
+# from the private identifier list.
 #
 # Exits 0 when clean. Exits 1 with a punch list when any violation
 # is detected. Run by CI on every PR; intended for pre-commit
@@ -77,33 +72,6 @@ while IFS= read -r f; do
     done < "$f"
 done < <(git ls-files 'acceptance/targets/*.toml' 2>/dev/null || true)
 
-# Rule 2 — no literal 192.0.2.X IP outside gitignored
-# local overlays. Pattern matches the operator rig's /24 only;
-# example IPs in docs (e.g. RFC 5737 198.51.100.X or 192.0.2.X)
-# are unrestricted.
-while IFS= read -r f; do
-    # The preflight script itself names the pattern in its rules
-    # documentation; exempt this script.
-    [[ "$f" == "scripts/preflight/check-acceptance-descriptor-leaks.sh" ]] && continue
-    matches=$(grep -nE '192\.0\.2\.[0-9]+' "$f" 2>/dev/null || true)
-    if [[ -n "$matches" ]]; then
-        while IFS= read -r m; do
-            VIOLATIONS+=("RIG_IP_LEAK: $f:$m")
-        done <<< "$matches"
-    fi
-done < <(git ls-files '*.toml' '*.yml' '*.yaml' '*.sh' '*.py' 2>/dev/null | grep -v '\.local\.toml$' || true)
-
-# Rule 3 — no literal evouser@ in committed sources.
-while IFS= read -r f; do
-    [[ "$f" == "scripts/preflight/check-acceptance-descriptor-leaks.sh" ]] && continue
-    matches=$(grep -nE 'evouser@' "$f" 2>/dev/null || true)
-    if [[ -n "$matches" ]]; then
-        while IFS= read -r m; do
-            VIOLATIONS+=("SERVICE_USER_LEAK: $f:$m")
-        done <<< "$matches"
-    fi
-done < <(git ls-files '*.toml' '*.yml' '*.yaml' '*.sh' '*.py' '*.md' 2>/dev/null | grep -v '\.local\.toml$' || true)
-
 if [[ ${#VIOLATIONS[@]} -eq 0 ]]; then
     echo "check-acceptance-descriptor-leaks.sh: OK (no leaks)"
     exit 0
@@ -120,14 +88,8 @@ if [[ ${#VIOLATIONS[@]} -gt 50 ]]; then
 fi
 echo
 echo "Remediation:"
-echo "  1. LIVE_VALUE_IN_DESCRIPTOR: rewrite the field to REPLACE_ME in the"
-echo "     committed descriptor. Move the real value into a sibling"
-echo "     '<name>.local.toml' overlay that .gitignore excludes."
-echo "  2. RIG_IP_LEAK: replace the literal 192.0.2.X address with an"
-echo "     environment-variable reference or move the value into a"
-echo "     gitignored local overlay. The rig address book is operator"
-echo "     infrastructure and must not appear in committed sources."
-echo "  3. SERVICE_USER_LEAK: replace the literal evouser@ user@host"
-echo "     reference with an environment-variable substitution."
+echo "  LIVE_VALUE_IN_DESCRIPTOR: rewrite the field to REPLACE_ME in the"
+echo "  committed descriptor. Move the real value into a sibling"
+echo "  '<name>.local.toml' overlay that .gitignore excludes."
 
 exit 1

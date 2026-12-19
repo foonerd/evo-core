@@ -12,9 +12,23 @@
 # Does NOT scan session-log and risk-register bodies, design novels,
 # CHANGELOG, or scratchpads.
 #
+# What counts as present. An eng root that is a git checkout is read
+# through git: only files git tracks are searched. A file that is
+# untracked or ignored cannot satisfy a claim, so a working copy and
+# a fresh clone of the same commit give the same answer. A root that
+# is not a git checkout (an extracted tree) is read from the file
+# system.
+#
+# A backtick name that ends in .md and is a file of the journal
+# itself names a journal document, not a shipped identifier. It is
+# counted and not looked for in the eng roots.
+#
 # Modes (EVO_IDENTIFIER_FRESHNESS_MODE):
-#   warn (default) — report, exit 0
-#   fail           — exit 1 on missing positively-claimed ids
+#   warn (default) — report, exit 0; a journal or eng roots that
+#                    cannot be found are reported and skipped
+#   fail           — exit 1 on missing positively-claimed ids, and
+#                    exit 1 when the journal or the eng roots cannot
+#                    be found: the check does not pass unread
 
 from __future__ import annotations
 
@@ -156,11 +170,102 @@ def positively_claimed_ticks(status: str) -> list[str]:
     return out
 
 
+_TRACKED: dict[Path, list[str] | None] = {}
+
+# Directories never searched, at any depth.
+SKIP_DIRS = ("target", "node_modules", "dist", "build")
+
+
+def tracked_files(root: Path) -> list[str] | None:
+    """Paths git tracks under root, relative to it. None when root is
+    not the top of a git checkout: the caller then reads the file
+    system."""
+    if root in _TRACKED:
+        return _TRACKED[root]
+    listed: list[str] | None = None
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if top.returncode == 0 and Path(top.stdout.strip()).resolve() == root.resolve():
+            ls = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                capture_output=True,
+                check=False,
+            )
+            if ls.returncode == 0:
+                listed = [
+                    p
+                    for p in ls.stdout.decode("utf-8", "replace").split("\0")
+                    if p
+                ]
+    except FileNotFoundError:
+        listed = None
+    _TRACKED[root] = listed
+    return listed
+
+
+def git_content(needle: str, root: Path) -> bool:
+    """Fixed-string search of the files git tracks under root, with
+    the same exclusions as the file-system search."""
+    cmd = [
+        "git",
+        "-C",
+        str(root),
+        "grep",
+        "-F",
+        "-l",
+        "-e",
+        needle,
+        "--",
+        ".",
+        ":(exclude,glob)**/*.md",
+    ] + [f":(exclude,glob)**/{d}/**" for d in SKIP_DIRS]
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if r.returncode > 1:
+        print(
+            f"check-identifier-freshness: git grep failed in {root}: "
+            f"{r.stderr.strip()}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def tracked_path_exists(rel: str, file_base: str, files: list[str]) -> bool:
+    """rel is a tracked file or a directory holding one, or file_base
+    is the name of a tracked file or of a directory on the way to
+    one. Build and dependency directories do not count."""
+    rel = rel.strip("/")
+    for path in files:
+        if rel and (path == rel or path.startswith(rel + "/")):
+            return True
+        parts = path.split("/")
+        if "target" in parts or "node_modules" in parts:
+            continue
+        if file_base and file_base in parts:
+            return True
+    return False
+
+
+def is_journal_document(tok: str, internal: Path) -> bool:
+    """tok names a Markdown file of the journal itself."""
+    if not tok.endswith(".md") or tok.startswith("/"):
+        return False
+    if ".." in Path(tok).parts:
+        return False
+    return (internal / tok).is_file()
+
+
 def rg_content(needle: str, roots: list[Path]) -> bool:
     """Fixed-string content search across eng roots, excluding
     build outputs and Markdown (so doc drift does not self-confirm).
-    Uses grep -r which is universally present on Unix; no external
-    tooling dep."""
+    A git checkout is searched through git (tracked files only);
+    any other root with grep -r, which is universally present on
+    Unix; no external tooling dep."""
     cmd = [
         "grep",
         "-r",
@@ -178,6 +283,10 @@ def rg_content(needle: str, roots: list[Path]) -> bool:
         needle,
     ]
     for root in roots:
+        if tracked_files(root) is not None:
+            if git_content(needle, root):
+                return True
+            continue
         try:
             r = subprocess.run(
                 cmd + [str(root)],
@@ -216,6 +325,11 @@ def rg_exists(needle: str, roots: list[Path]) -> bool:
     )
     if look_for_file:
         for root in roots:
+            files = tracked_files(root)
+            if files is not None:
+                if tracked_path_exists(rel, base.split("::")[0], files):
+                    return True
+                continue
             if (root / rel).exists():
                 return True
             if not base:
@@ -255,6 +369,14 @@ def main() -> int:
     internal = internal_root()
     adr_dir = internal / "adr"
     if not adr_dir.is_dir():
+        if m == "fail":
+            print(
+                f"check-identifier-freshness: FAIL: journal adr/ not "
+                f"found at {adr_dir} (set EVO_INTERNAL_ROOT). In fail "
+                f"mode the check does not pass unread.",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"check-identifier-freshness: journal adr/ not found at "
             f"{adr_dir} (set EVO_INTERNAL_ROOT). Skipping.",
@@ -264,6 +386,14 @@ def main() -> int:
 
     roots = eng_roots()
     if not roots:
+        if m == "fail":
+            print(
+                "check-identifier-freshness: FAIL: no eng roots found "
+                "(set EVO_ENG_ROOTS). In fail mode the check does not "
+                "pass unread.",
+                file=sys.stderr,
+            )
+            return 1
         print(
             "check-identifier-freshness: no eng roots found. Skipping.",
             file=sys.stderr,
@@ -287,13 +417,24 @@ def main() -> int:
 
     failures: list[tuple[str, str]] = []
     checked = 0
+    journal_documents = 0
     for path in realised:
         text = path.read_text(encoding="utf-8", errors="replace")
         status = status_paragraph(text)
         for tok in positively_claimed_ticks(status):
+            if is_journal_document(tok, internal):
+                journal_documents += 1
+                continue
             checked += 1
             if not rg_exists(tok, roots):
                 failures.append((path.name, tok))
+
+    if journal_documents:
+        print(
+            f"check-identifier-freshness: {journal_documents} journal "
+            f"document name(s) not looked for in the eng roots",
+            file=sys.stderr,
+        )
 
     if not failures:
         print(
